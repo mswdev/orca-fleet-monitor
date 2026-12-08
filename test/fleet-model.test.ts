@@ -705,6 +705,33 @@ describe('Fleet Monitor versions across the fleet', () => {
   })
 })
 
+describe('Orca versions across the fleet', () => {
+  const on = (id: string, orcaVersion: string | undefined, extra: Partial<MachineView> = {}) =>
+    machine({ id, name: id === 'local' ? 'This desk' : `Box ${id}`, ...(id === 'local' ? { kind: 'local' as const } : {}), ...(orcaVersion === undefined ? {} : { orcaVersion }), ...extra })
+  const fleetOf = (...machines: MachineView[]) => toFleet(view(machines), NOW).machines
+
+  test('a machine behind the newest Orca is out of date, and says which machine runs the newest', () => {
+    const [here, same, old, unknown] = fleetOf(on('local', '1.4.287'), on('env-a', '1.4.287'), on('env-b', '1.4.280'), on('env-c', undefined))
+    assert.deepEqual(here!.orcaVersion, { version: '1.4.287', outdated: false, newest: '1.4.287', newestOn: null })
+    assert.equal(same!.orcaVersion?.outdated, false)
+    assert.deepEqual(old!.orcaVersion, { version: '1.4.280', outdated: true, newest: '1.4.287', newestOn: 'This desk' })
+    assert.equal(unknown!.orcaVersion, null, 'not known: none, and never out of date')
+  })
+
+  test('this computer can be the one behind; an offline machine counts as last known', () => {
+    const [here, away] = fleetOf(on('local', '1.4.280'), on('env-a', '1.5.0-rc.1', { online: false, status: 'offline' }))
+    assert.deepEqual([here!.orcaVersion?.outdated, here!.orcaVersion?.newest, here!.orcaVersion?.newestOn], [true, '1.5.0-rc.1', 'Box env-a'])
+    assert.equal(away!.orcaVersion?.outdated, false)
+  })
+
+  test('one machine alone, or all on one version, is current; nothing that is not a version is shown', () => {
+    assert.equal(fleetOf(on('local', '1.4.0'))[0]!.orcaVersion?.outdated, false)
+    const [a, b] = fleetOf(on('env-a', '1.4.287+win'), on('env-b', '1.4.287'))
+    assert.deepEqual([a!.orcaVersion?.outdated, b!.orcaVersion?.outdated], [false, false], 'build metadata does not rank')
+    assert.equal(fleetOf(on('env-a', 'latest'))[0]!.orcaVersion, null)
+  })
+})
+
 describe('health colour contrast', () => {
   test('the design colours stand on a white card; a tinted light card needs the stronger set', async () => {
     const { contrastRatio, needsStrongerHealth } = await import('../panel/contrast.mjs')

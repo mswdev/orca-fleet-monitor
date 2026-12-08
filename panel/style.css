@@ -425,6 +425,24 @@ body {
   color: var(--fm-health-critical);
   border-color: color-mix(in srgb, var(--fm-health-critical) 55%, var(--fm-border));
 }
+/* The version of Orca a machine runs: small, at the bottom right of its card, closer to the
+ * readings than the card's gap; in the critical colour when another machine runs a newer one. */
+.fm-card-orca {
+  align-self: flex-end;
+  max-width: 100%;
+  margin-top: -6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--fm-mono);
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--fm-muted-fg);
+}
+.fm-card-orca--old {
+  font-weight: 600;
+  color: var(--fm-health-critical);
+}
 .fm-level {
   flex: none;
   display: inline-flex;

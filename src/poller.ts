@@ -44,6 +44,7 @@ import {
   parseEnvironments,
   parseLocalHostName,
   parseLogs,
+  parseOrcaStatus,
   type Envelope,
   type RemotePluginInfo
 } from './parse.ts'
@@ -58,6 +59,13 @@ export const PLUGIN_LIST_INTERVAL_MS = 5 * 60_000
 export const BASIC_PLUGIN_RECHECK_MS = 30_000
 /** How often the name Orca shows for this computer (`orca host list`) is re-read. */
 export const LOCAL_NAME_INTERVAL_MS = 30 * 60_000
+/** How often, while a panel is open, each machine that answers is asked which version of Orca it
+ *  runs (`orca status`). That changes only when Orca restarts there; one that comes back from
+ *  offline is asked again at once. */
+export const ORCA_VERSION_INTERVAL_MS = 5 * 60_000
+/** The first wait before asking again after a failed `orca status`, doubling with each failure up
+ *  to ORCA_VERSION_INTERVAL_MS: the version is only shown, so it need not be hurried. */
+export const ORCA_VERSION_RETRY_MS = 60_000
 const LOCAL_NAME_RETRY_MS = 5 * 60_000
 /** With a fresh beacon, diagnostics (memory, workspaces) are read at most this often while fast. */
 export const FULL_TIER_DIAG_MIN_MS = 15_000
@@ -147,7 +155,7 @@ export type RemoteProcessLine = {
   largest: TopProcess | null
 }
 
-type Feed = 'diag' | 'keys' | 'beacon'
+type Feed = 'diag' | 'keys' | 'beacon' | 'status'
 type Lane = 'main' | 'probe'
 
 type Slot = {
@@ -224,6 +232,11 @@ type Slot = {
   /** The process using the most memory, last known from its lines, and when its figure was read
    *  (local clock): kept while it publishes no newer line with memory figures. */
   lastLargest: { largest: TopProcess; at: number } | null
+  /** The version of Orca it runs, last known (`orca status`): kept through a failed read and while
+   *  it is offline. Null before the first answer that names one. */
+  orcaVersion: string | null
+  /** `orca status` reads in a row that failed, for their back-off. */
+  statusFailures: number
 }
 
 export type MachineEntry = { state: MachineState; history: HistoryRing }
@@ -403,7 +416,8 @@ export class FleetPoller {
       const feed = this.nextFeed(slot, now)
       if (feed) due.push({ slot, feed, at: this.dueOf(slot, feed, now) })
     }
-    due.sort((a, b) => a.at - b.at)
+    // Readings first, oldest first; a machine's Orca version after every reading due.
+    due.sort((a, b) => Number(a.feed === 'status') - Number(b.feed === 'status') || a.at - b.at)
     for (const { slot, feed, at } of due) {
       const lane = this.laneOf(slot, feed)
       if (this.hasRoom(lane)) void this.startFeed(slot, feed, at, lane)
@@ -424,6 +438,7 @@ export class FleetPoller {
     if (slot.status !== 'online' || slot.failures > 0 || slot.callFailed) return 'probe'
     if (feed === 'keys' && slot.keyFailures > 0) return 'probe'
     if (feed === 'beacon' && slot.logFailures > 0) return 'probe'
+    if (feed === 'status' && slot.statusFailures > 0) return 'probe'
     return 'main'
   }
 
@@ -446,6 +461,9 @@ export class FleetPoller {
       const at = this.dueOf(slot, feed, now)
       if (at <= now && (best === null || at < this.dueOf(slot, best, now))) best = feed
     }
+    // Its Orca version is only shown, so it is read only while a panel is open, and only when no
+    // reading of the machine is due, however long it has waited.
+    if (best === null && this.mode(now) === 'fast' && (slot.kind === 'local' || slot.status === 'online') && slot.due.status <= now) return 'status'
     return best
   }
 
@@ -583,6 +601,7 @@ export class FleetPoller {
     try {
       if (feed === 'diag') await this.readDiagnostics(slot, dueAt)
       else if (feed === 'keys') await this.readPluginKeys(slot)
+      else if (feed === 'status') await this.readOrcaStatus(slot)
       else await this.readBeacon(slot, dueAt)
     } catch (error) {
       this.deps.log?.(`poll ${feed} failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -708,6 +727,8 @@ export class FleetPoller {
     if (wasOffline && slot.kind === 'remote') {
       slot.due.keys = Math.min(slot.due.keys, now)
       slot.due.beacon = Math.min(slot.due.beacon, now)
+      // Back from offline: Orca may have been updated and restarted there meanwhile.
+      slot.due.status = Math.min(slot.due.status, now)
     }
     slot.due.diag = nextDue(dueAt, this.diagInterval(slot, now), now)
     // A machine marked lost whose memory comes from Orca is back; one that reports its own Mac
@@ -758,6 +779,29 @@ export class FleetPoller {
       slot.lastLargest = null
     }
     slot.due.keys = now + PLUGIN_LIST_INTERVAL_MS
+    this.remerge(slot, false)
+    this.changed()
+  }
+
+  /** Which version of Orca the machine runs. A failed read keeps the last version known and is
+   *  tried again later and later, in the probe lane; it never counts against the machine, whose
+   *  diagnostics say whether it answers. */
+  private async readOrcaStatus(slot: Slot): Promise<void> {
+    const args = ['status', '--json']
+    if (slot.kind === 'remote') args.push('--environment', slot.id)
+    const { envelope } = await this.callCli(args)
+    if (this.stopped || !this.slots.has(slot.id)) return
+    const now = this.deps.now()
+    const status = parseOrcaStatus(envelope)
+    if (!status) {
+      slot.statusFailures += 1
+      slot.due.status = now + Math.min(ORCA_VERSION_INTERVAL_MS, ORCA_VERSION_RETRY_MS * 2 ** (slot.statusFailures - 1))
+      return
+    }
+    slot.statusFailures = 0
+    slot.due.status = now + ORCA_VERSION_INTERVAL_MS
+    if (status.version === slot.orcaVersion) return
+    slot.orcaVersion = status.version
     this.remerge(slot, false)
     this.changed()
   }
@@ -1082,7 +1126,7 @@ export class FleetPoller {
       busy: false,
       callStartedAt: null,
       callFailed: false,
-      due: { diag: now, keys: now, beacon: now },
+      due: { diag: now, keys: now, beacon: now, status: now },
       failures: 0,
       status: kind === 'local' ? 'online' : 'connecting',
       lastSeenAt: null,
@@ -1121,7 +1165,9 @@ export class FleetPoller {
       watch: false,
       diagFed: null,
       processes: null,
-      lastLargest: null
+      lastLargest: null,
+      orcaVersion: null,
+      statusFailures: 0
     }
     this.remerge(slot, false)
     return slot
@@ -1173,7 +1219,8 @@ export class FleetPoller {
       memoryRules: this.settings.memoryRules,
       platform: slot.kind === 'local' ? (this.deps.localPlatform ?? null) : null,
       processLine: slot.kind === 'local' ? this.localProcessList() : slot.processes ? { takenAt: slot.processes.takenAt } : null,
-      lastLargest: slot.kind === 'local' ? (this.localProcessesNow()?.lastLargest ?? null) : slot.lastLargest
+      lastLargest: slot.kind === 'local' ? (this.localProcessesNow()?.lastLargest ?? null) : slot.lastLargest,
+      orcaVersion: slot.orcaVersion
     })
     // Watch mode follows the last reading; offline, it keeps what it was.
     if (slot.state.online) slot.watch = this.elevated(slot.state)

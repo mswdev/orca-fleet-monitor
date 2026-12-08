@@ -7,6 +7,7 @@ import {
   firstEntries,
   isEnvironmentId,
   isPluginKey,
+  isPluginVersion,
   lastEntries,
   TEXT_LIMITS
 } from './bounds.ts'
@@ -235,4 +236,18 @@ export function parseLogs(envelope: Envelope): LogLines | null {
   }
   const result = record(envelope.result)
   return { pluginKey: text(result.pluginKey), lines: lastEntries(result.lines, COUNT_LIMITS.logLines) }
+}
+
+/**
+ * The version of Orca a machine runs, from `orca status --json` (with `--environment <id>` for a
+ * paired server, which answers for itself): `result.runtime.appVersion`. `version` is null when
+ * the answer names none (an older Orca) or names something that is not a semantic version of at
+ * most PLUGIN_VERSION_MAX characters, since it is another machine's text. Null for a failed call.
+ */
+export function parseOrcaStatus(envelope: Envelope): { version: string | null } | null {
+  if (!envelope.ok) {
+    return null
+  }
+  const value = record(record(envelope.result).runtime).appVersion
+  return { version: isPluginVersion(value) ? value : null }
 }

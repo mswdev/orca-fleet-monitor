@@ -205,6 +205,14 @@ export type MachineModel = {
     newestOn: string | null
     update: string | null
   } | null
+  /** The version of Orca it runs, last known; null while not known. `outdated` when another
+   *  machine runs a newer one: `newest`, on `newestOn`. */
+  orcaVersion: {
+    version: string
+    outdated: boolean
+    newest: string | null
+    newestOn: string | null
+  } | null
   lastKnown: { cpuPct: number | null; memPct: number | null }
   /** Network, disk, GPU and battery (1.2): each null unless the machine is online and is this Mac
    *  or a Mac running Fleet Monitor 1.2. Rates are bytes per second. */

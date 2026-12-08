@@ -123,6 +123,15 @@ function outdatedTag(m) {
   return h('span', { class: 'fm-tag fm-tag--warn', title: 'Fleet Monitor is out of date on this machine', 'aria-hidden': 'true' }, 'Outdated Version')
 }
 
+/** On a card, the version of Orca the machine runs, small at the bottom right: in red when another
+ *  machine runs a newer one, which its title (shown on hover) names. The card's label says it too. */
+function cardOrca(m) {
+  const o = m.orcaVersion
+  if (!o) return null
+  const title = o.outdated ? `Orca ${o.version} is out of date: ${o.newestOn} runs ${o.newest}` : `Orca ${o.version}: none of your machines runs a newer one`
+  return h('span', { class: o.outdated ? 'fm-card-orca fm-card-orca--old' : 'fm-card-orca', title, 'aria-hidden': 'true' }, `Orca ${o.version}`)
+}
+
 /** A big percentage. Its figure counts to a new reading rather than jump to it (motion.mjs). */
 function big(value, large = false) {
   const text = pct(value)
@@ -268,9 +277,10 @@ function cardAria(m, now) {
   const mem = memAria(m)
   const why = m.reasons.length > 0 ? ` (${m.reasons.join('; ')})` : ''
   const outdated = m.fleetMonitor?.outdated ? ' Fleet Monitor is out of date there.' : ''
+  const orca = m.orcaVersion ? ` Orca ${m.orcaVersion.version}${m.orcaVersion.outdated ? `, out of date: ${m.orcaVersion.newestOn} runs ${m.orcaVersion.newest}` : ''}.` : ''
   // As of this draw (each new reading redraws the card), not ticking: a label is not a live region.
   const fresh = m.readingAt === null ? '' : ` Newest reading ${agoShort(m.readingAt, now)}.`
-  return `${m.name}${m.tag ? ` (${m.tag})` : ''}, ${m.healthLabel}${why}. ${cpu}, ${mem}.${outdated}${fresh} Open details.`
+  return `${m.name}${m.tag ? ` (${m.tag})` : ''}, ${m.healthLabel}${why}. ${cpu}, ${mem}.${outdated}${orca}${fresh} Open details.`
 }
 
 /** The card of a machine that stopped answering while its memory was elevated. */
@@ -357,7 +367,8 @@ function card(m, now, drag = { lifted: false, movable: false }) {
       { class: 'fm-metrics' },
       metric('CPU', m.cpu.pct, m.cpu.estimated ? (m.cpu.pct === null ? 'no estimate' : 'estimate') : coresText(m), m.cpu.tone, spark(m.cpu, now, 'spark:cpu')),
       metric(m.mem.label, m.mem.reliable ? m.mem.pct : null, memSub(m, false), m.mem.tone, spark(m.mem, now, 'spark:mem'), pressureMarker(m))
-    )
+    ),
+    cardOrca(m)
   )
 }
 
@@ -918,6 +929,14 @@ function systemFacts(m, fahrenheit) {
   facts.push(...tempFacts(m, fahrenheit))
   if (m.uptimeSec !== null) facts.push({ k: 'Uptime', v: duration(m.uptimeSec) })
   if (m.orca) facts.push({ k: 'Orca itself', v: `${share(m.orca.cpuPct)} CPU · ${size(m.orca.memBytes)}` })
+  const orca = m.orcaVersion
+  if (orca) {
+    facts.push({
+      k: 'Orca version',
+      v: orca.outdated ? h('span', { class: 'fm-version-old' }, orca.version) : orca.version,
+      note: orca.outdated ? `out of date · ${orca.newest} on ${orca.newestOn}` : ''
+    })
+  }
   const fm = m.fleetMonitor
   if (fm) {
     const version = fm.version ?? (fm.legacy ? `older than ${FIRST_VERSIONED}` : 'not known')
@@ -967,6 +986,7 @@ function lastKnownFacts(m) {
     facts.push({ k: m.mem.label, v: mem ? `${pct(m.lastKnown.memPct)}% · ${mem}` : `${pct(m.lastKnown.memPct)}%` })
   }
   if (m.chip) facts.push({ k: chipLabel(m), v: m.chip })
+  if (m.orcaVersion) facts.push({ k: 'Orca version', v: m.orcaVersion.version })
   return facts
 }
 

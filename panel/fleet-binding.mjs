@@ -460,6 +460,27 @@ function withParity(machines) {
   return machines
 }
 
+/**
+ * Which version of Orca each machine runs, against the newest any of them runs as last known
+ * (an offline machine's included): `outdated` when it is behind, `newest` (as the machine running
+ * it gives it) and `newestOn` (that machine; this computer first). A machine whose version is not
+ * known has none, and is never out of date. Orca does not say which releases exist, only which
+ * one it runs, so machines all on the same version are all current.
+ */
+function withOrcaParity(machines) {
+  const known = machines.filter((m) => m.orcaVersion)
+  let top = null
+  for (const m of known) if (top === null || compareVersions(m.orcaVersion.version, top) > 0) top = m.orcaVersion.version
+  if (top === null) return machines
+  const ranksTop = (m) => compareVersions(m.orcaVersion.version, top) === 0
+  const holder = known.find((m) => m.local && ranksTop(m)) ?? known.find(ranksTop)
+  for (const m of known) {
+    const behind = compareVersions(m.orcaVersion.version, top) < 0
+    m.orcaVersion = { ...m.orcaVersion, outdated: behind, newest: holder.orcaVersion.version, newestOn: behind ? holder.name : null }
+  }
+  return machines
+}
+
 /** The worker's defaults (src/health.ts), for a snapshot that carries no thresholds. */
 export const DEFAULT_THRESHOLDS = Object.freeze({
   cpu: Object.freeze({ busy: 70, strained: 85, critical: 95 }),
@@ -1140,6 +1161,8 @@ function toMachine(m, thresholds, now, context) {
       : online && !basic
         ? { ...remoteVersion(m.beacon), outdated: false, newest: null, newestOn: null, update: updateCommand(m, context) }
         : null,
+    // The version of Orca it runs, last known (src/poller.ts reads it); withOrcaParity() adds the rest.
+    orcaVersion: versionOf(m.orcaVersion) ? { version: m.orcaVersion, outdated: false, newest: null, newestOn: null } : null,
     lastKnown: { cpuPct: newestCpu?.value ?? cpuPct, memPct: newestMem?.value ?? (memReliable ? memPct : null) },
     ...systemOf(m, history, now),
     processes: processSummaryOf(m, m.memory && finite(m.memory.total) ? m.memory.total : null, now)
@@ -1177,7 +1200,7 @@ export function toFleet(view, now = Date.now()) {
   const ambiguous = ambiguousNames(raw.filter((m) => m.kind !== 'local'))
   const version = versionOf(view.cli?.version)
   const pluginKey = typeof view.cli?.pluginKey === 'string' ? view.cli.pluginKey : null
-  const machines = withParity(raw.map((m) => toMachine(m, thresholds, now, { launcher, ambiguous, version, pluginKey })))
+  const machines = withOrcaParity(withParity(raw.map((m) => toMachine(m, thresholds, now, { launcher, ambiguous, version, pluginKey }))))
   const cliError = [view.cli?.error, view.cli?.runError].map((e) => (typeof e === 'string' && e ? plainText(e) : null)).find(Boolean) ?? null
   return {
     state: 'live',
