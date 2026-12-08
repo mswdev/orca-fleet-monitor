@@ -90,6 +90,8 @@ To add a machine, pair it in Orca under **Settings → Remote Orca servers → A
 
 A paired server appears at the basic level as soon as Orca reaches it. Install Fleet Monitor on that server too and it moves to the full level. This computer is always full.
 
+A server that runs Orca's headless server instead of the desktop app stays at basic for now. That server does not load plugins yet, so Fleet Monitor cannot be installed on it. This covers a WSL host, the server-only Linux install, and `orca serve` on Linux, which uses it by default.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="media/readme/level-basic-dark.png">
