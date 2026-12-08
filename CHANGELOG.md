@@ -2,12 +2,16 @@
 
 Each release's notes. Releases before 1.4.0 have theirs on the [releases page](https://github.com/mswdev/orca-fleet-monitor/releases).
 
-## Unreleased
+## 1.6.0
+
+Which version of Orca each machine runs, and taller graphs on the cards.
 
 - Each machine's card shows which version of Orca it runs, small at its bottom right. It is red when another of your machines runs a newer one, and pointing at it names that machine. The detail's System section lists it as **Orca version**, and an offline machine's detail keeps the last one known.
 - The version comes from `orca status`, asked of each machine every 5 minutes while a panel is open, and at once when one comes back from offline. Orca does not say which releases exist, so a machine is out of date only against your others.
+- A machine's Orca version shows whether or not Fleet Monitor is installed on it.
 - The graphs on each card are a little taller, 36 px instead of 28.
-- Asks for no new access.
+- The README says that a server on Orca's headless server stays at the basic level, because that server does not load plugins yet.
+- 1.6.0 asks for no new access, so an update keeps its approval.
 
 907 tests.
 
