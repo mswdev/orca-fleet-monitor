@@ -425,6 +425,24 @@ body {
   color: var(--fm-health-critical);
   border-color: color-mix(in srgb, var(--fm-health-critical) 55%, var(--fm-border));
 }
+/* The version of Orca a machine runs: at the bottom right of its card, the size of the panel's own
+ * version at its foot. It sits in the card's bottom padding, close under the readings, so a card
+ * grows little for it; in the critical colour when another machine runs a newer one. */
+.fm-card-orca {
+  align-self: flex-end;
+  max-width: 100%;
+  margin: -7px 0 -8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--fm-mono);
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--fm-muted-fg);
+}
+.fm-card-orca--old {
+  color: var(--fm-health-critical);
+}
 .fm-level {
   flex: none;
   display: inline-flex;
@@ -518,12 +536,12 @@ body {
 .fm-spark-box {
   position: relative;
   display: block;
-  height: 28px;
+  height: 36px;
 }
 .fm-spark {
   display: block;
   width: 100%;
-  height: 28px;
+  height: 36px;
   overflow: hidden;
   color: var(--fm-tone);
   transition: color 400ms ease;

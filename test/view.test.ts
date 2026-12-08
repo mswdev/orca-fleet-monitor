@@ -594,6 +594,45 @@ describe('a machine that stopped answering while its memory was short', () => {
   })
 })
 
+describe('the version of Orca each machine runs', () => {
+  const fleetOf = (...remotes: MachineView[]) => viewOf([local({ orcaVersion: '1.4.287' }), ...remotes])
+
+  test('a card shows it small at its bottom right, its title on hover, and its label says it', () => {
+    const v = mount(fleetOf(machine({ orcaVersion: '1.4.287' })))
+    const card = $(v.root, '[data-action="open"][data-id="env-a"]')!
+    const foot = (card.childNodes as FakeElement[]).at(-1)!
+    assert.equal(foot.getAttribute('class'), 'fm-card-orca', 'last, below the readings')
+    assert.equal(text(foot), 'Orca 1.4.287')
+    assert.equal(foot.getAttribute('title'), 'Orca 1.4.287: none of your machines runs a newer one')
+    assert.equal(foot.getAttribute('aria-hidden'), 'true')
+    assert.match(card.getAttribute('aria-label') ?? '', / Orca 1\.4\.287\. Open details\.$/)
+  })
+
+  test('out of date, it is red, and its title and label name the machine that runs the newest', () => {
+    const v = mount(fleetOf(machine({ orcaVersion: '1.4.280' })))
+    const card = $(v.root, '[data-action="open"][data-id="env-a"]')!
+    const foot = $(card, '.fm-card-orca')!
+    assert.equal(foot.getAttribute('class'), 'fm-card-orca fm-card-orca--old')
+    assert.equal(foot.getAttribute('title'), 'Orca 1.4.280 is out of date: This desk runs 1.4.287')
+    assert.match(card.getAttribute('aria-label') ?? '', /Orca 1\.4\.280, out of date: This desk runs 1\.4\.287\./)
+    assert.equal($(v.root, '[data-id="local"] .fm-card-orca--old'), null, 'not on the one up to date')
+    v.handle.show('env-a')
+    const row = v.root.querySelectorAll('.fm-fact').find((r) => text($(r, 'dt')!) === 'Orca version')!
+    assert.equal(text($(row, '.fm-version-old')!), '1.4.280')
+    assert.match(text(row), /out of date · 1\.4\.287 on This desk/)
+  })
+
+  test('none where it is not known, and none on an offline card, whose detail keeps the last known', () => {
+    const v = mount(fleetOf(machine({ id: 'env-b', name: 'Quiet' }), machine({ orcaVersion: '1.4.280', online: false, status: 'offline' })))
+    assert.equal($(v.root, '[data-id="env-b"] .fm-card-orca'), null)
+    assert.ok(!/Orca/.test($(v.root, '[data-id="env-b"]')!.getAttribute('aria-label') ?? ''), 'nor in its label')
+    assert.equal($(v.root, '[data-id="env-a"] .fm-card-orca'), null)
+    v.handle.show('env-a')
+    const row = v.root.querySelectorAll('.fm-fact').find((r) => text($(r, 'dt')!) === 'Orca version')!
+    assert.equal(text($(row, 'dd')!), '1.4.280')
+  })
+})
+
 describe('Fleet Monitor out of date on a machine', () => {
   const versioned = (version: string | null) =>
     machine({ beacon: { state: 'fresh', ageMs: 1_000, seq: 9, pluginKey: 'local.fleet-monitor', remotePlugin: 'running', version } })

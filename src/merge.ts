@@ -57,6 +57,8 @@ export type MergeInput = {
   /** The process using the most memory, last known, and when its memory figure was read (worker
    *  clock): kept through pauses, apart from any list (src/poller.ts, src/monitor.ts). */
   lastLargest?: { largest: TopProcess; at: number } | null
+  /** The version of Orca it runs, from `orca status`; null or absent while not known. */
+  orcaVersion?: string | null
 }
 
 /** A last-known largest process older than this is no longer shown. */
@@ -222,6 +224,7 @@ export function mergeMachine(input: MergeInput): MachineState {
     orca: diag
       ? { cpu: diag.app.cpu, memory: diag.app.memory, totalCpu: diag.totalCpu, totalMemory: diag.totalMemory }
       : null,
+    ...(input.orcaVersion ? { orcaVersion: input.orcaVersion } : {}),
     workspaces: diag ? topWorkspaces(diag.workspaces, input.topLimit ?? 5) : { byCpu: [], byMemory: [] },
     health: { level: 'unknown', reasons: [], cpu: null, memory: null },
     beacon: {

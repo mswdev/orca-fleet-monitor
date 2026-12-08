@@ -6,7 +6,7 @@ import { sampleSnapshot } from './sample-fleet.mjs'
  * state: live | empty | connecting | loading (never answers) | error (worker unreachable)
  * live: true posts a changing update every 2 s, as the worker does while a panel is open.
  */
-export function createFakeOrca({ state = 'live', live = false, now = () => Date.now(), external = true, version = null } = {}) {
+export function createFakeOrca({ state = 'live', live = false, now = () => Date.now(), external = true, version = null, orcaVersion = null } = {}) {
   const handlers = new Map()
   let seq = 1
   let snapshot = null
@@ -61,6 +61,15 @@ export function createFakeOrca({ state = 'live', live = false, now = () => Date.
               cli: { ...snapshot.cli, version },
               // A worker of 1.4 says null for a beacon that names no version (from before 1.4).
               machines: snapshot.machines.map((m) => (m.kind === 'remote' ? { ...m, beacon: { ...m.beacon, version: m.id === 'mini' ? null : version } } : m))
+            }
+          }
+          // Orca's own version only when asked for too: every machine on it but the Mac mini, one
+          // patch release behind, and ci-runner-02, whose Orca has not said yet.
+          if (orcaVersion) {
+            const older = orcaVersion.replace(/(\d+)$/, (patch) => String(Math.max(0, Number(patch) - 1)))
+            snapshot = {
+              ...snapshot,
+              machines: snapshot.machines.map((m) => (m.id === 'ci' ? m : { ...m, orcaVersion: m.id === 'mini' ? older : orcaVersion }))
             }
           }
           return Promise.resolve(snapshot)

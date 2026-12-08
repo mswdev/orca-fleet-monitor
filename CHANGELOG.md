@@ -2,6 +2,15 @@
 
 Each release's notes. Releases before 1.4.0 have theirs on the [releases page](https://github.com/mswdev/orca-fleet-monitor/releases).
 
+## Unreleased
+
+- Each machine's card shows which version of Orca it runs, small at its bottom right. It is red when another of your machines runs a newer one, and pointing at it names that machine. The detail's System section lists it as **Orca version**, and an offline machine's detail keeps the last one known.
+- The version comes from `orca status`, asked of each machine every 5 minutes while a panel is open, and at once when one comes back from offline. Orca does not say which releases exist, so a machine is out of date only against your others.
+- The graphs on each card are a little taller, 36 px instead of 28.
+- Asks for no new access.
+
+907 tests.
+
 ## 1.5.1
 
 - A new setting, **Show Star on GitHub**, hides the Star on GitHub link at the foot of the panel when you turn it off. The version number stays.
