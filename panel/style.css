@@ -536,12 +536,12 @@ body {
 .fm-spark-box {
   position: relative;
   display: block;
-  height: 28px;
+  height: 36px;
 }
 .fm-spark {
   display: block;
   width: 100%;
-  height: 28px;
+  height: 36px;
   overflow: hidden;
   color: var(--fm-tone);
   transition: color 400ms ease;

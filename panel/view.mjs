@@ -310,7 +310,7 @@ function skeletonMetrics() {
       { class: 'fm-skel-col' },
       h('div', { class: 'fm-skel-bar', style: { width: labelWidth, height: '9px' } }),
       h('div', { class: 'fm-skel-bar', style: { width: '54px', height: '18px' } }),
-      h('div', { class: 'fm-skel-bar', style: { height: '26px' } })
+      h('div', { class: 'fm-skel-bar', style: { height: '34px' } })
     )
   return h('div', { class: 'fm-skel-row' }, column('30px'), column('44px'))
 }
