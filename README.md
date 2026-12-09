@@ -252,7 +252,7 @@ On a Linux desktop, type `orca-ide` where these commands say `orca`.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Language · 语言 | Follow Orca | The language of the panel, the status bar item and memory alerts: English or Simplified Chinese (简体中文). Follow Orca uses Orca's own language, and English where Fleet Monitor has no translation for it. [Languages](#languages) has the details. |
+| Language | Follow Orca | The language of the panel, the status bar item and memory alerts: any language Orca itself comes in. Follow Orca uses Orca's own language. [Languages](#languages) has the details. |
 | Fast interval | 5 s | How often machines are read while a Fleet Monitor panel is open. 2 to 60 seconds. |
 | Slow interval | 60 s | How often they are read for the status bar while no panel is open. 15 seconds to 1 hour. |
 | CPU busy, strained, critical at | 70,&nbsp;85,&nbsp;95&nbsp;% | The thresholds for the CPU level. |
@@ -268,11 +268,11 @@ On a Linux desktop, type `orca-ide` where these commands say `orca`.
 
 ## Languages
 
-Fleet Monitor speaks English and Simplified Chinese (简体中文). By default it follows Orca's own language; the **Language · 语言** setting picks one instead. Where Orca's language has no translation (Traditional Chinese among them, for now), it is English. Before a panel has opened since the plugin started, the status bar and alerts follow the operating system's language, because Orca tells only panels its language.
+Fleet Monitor speaks every language Orca itself comes in: English, Simplified Chinese (简体中文), Traditional Chinese (繁體中文), Korean (한국어), Japanese (日本語), Spanish (Español), French (Français), Portuguese (Português), Russian (Русский), Turkish (Türkçe) and German (Deutsch). By default it follows Orca's own language; the **Language** setting picks one instead. A language Fleet Monitor has no translation for (one a language-pack plugin adds to Orca, say) is shown in English. Before a panel has opened since the plugin started, the status bar and alerts follow the operating system's language, because Orca tells only panels its language.
 
-Orca shows a plugin's setting names, descriptions and command names as the plugin's manifest writes them, in one language, so those stay in English. The language setting's own name and choices are written in both.
+Orca shows a plugin's setting names, descriptions and command names as the plugin's manifest writes them, in one language, so those stay in English. The language setting lists each language in its own name.
 
-To add a language, copy `panel/locales/en.mjs` to a file named for the language (`ja.mjs`, `pt-BR.mjs`), translate its strings, add it to `panel/locales/index.mjs`, and add its id and name to the `language` setting in `orca-plugin.json`. Any string left out shows in English. `npm test` checks that each file's keys and placeholders match English.
+To add a language, copy `panel/locales/en.mjs` to a file named for the language (`ja.mjs`, `pt-BR.mjs`), translate its strings, add it to `panel/locales/index.mjs`, and add its id and name to the `language` setting in `orca-plugin.json`. Any string left out shows in English. `npm test` checks that each file's keys and placeholders match English. The translations other than English were written with an AI translator agent (`.claude/agents/fleet-translator.md`), using Orca's own translation of each language for its terms, and have not all been checked by native speakers yet: corrections are welcome. To add a language with it, ask Claude Code to run the `fleet-translator` agent for that language; `node tools/check-locale.mjs panel/locales/<id>.mjs` checks a file by hand.
 
 ## In the background
 

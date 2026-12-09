@@ -37,8 +37,7 @@ export function setLanguage(id) {
 /**
  * The language offered for a BCP 47 tag or a POSIX locale ("zh-CN", "zh_CN.UTF-8", "en-GB"), or
  * null when none is. Simplified Chinese answers zh, zh-CN, zh-SG and zh-Hans-*; Traditional Chinese
- * (zh-TW, zh-HK, zh-MO, zh-Hant-*) is not Simplified and gets null, so English, until it has a file
- * of its own.
+ * answers zh-Hant-*, zh-TW, zh-HK and zh-MO (as Orca matches them), and never falls back on Simplified.
  */
 export function matchLocale(tag) {
   if (typeof tag !== 'string') return null

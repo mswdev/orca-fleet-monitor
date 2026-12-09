@@ -57,7 +57,7 @@ describe('locale files', () => {
     }
     assert.deepEqual(
       languages().map((l) => l.id),
-      ['en', 'zh-CN']
+      ['en', 'zh-CN', 'zh-Hant', 'ko', 'ja', 'es', 'fr', 'pt', 'ru', 'tr', 'de']
     )
   })
 
@@ -80,15 +80,26 @@ describe('locale files', () => {
     }
   })
 
-  test('Simplified Chinese translates every key, and none is left blank', () => {
-    const zh = LOCALES['zh-CN']!.strings
-    const missing = Object.keys(en).filter((key) => !Object.hasOwn(zh, key))
-    assert.deepEqual(missing, [])
-    for (const [key, entry] of Object.entries(zh)) {
-      const texts = typeof entry === 'string' ? [entry] : Object.values(entry)
-      // Joiners and a few deliberate empties: everything else says something.
-      if (key.startsWith('punct.')) continue
-      for (const text of texts) assert.ok(typeof text === 'string' && text.trim().length > 0, `zh-CN ${key} is blank`)
+  test('every language translates every key, and none is left blank', () => {
+    for (const { id } of languages()) {
+      const strings = LOCALES[id]!.strings
+      assert.deepEqual(Object.keys(en).filter((key) => !Object.hasOwn(strings, key)), [], `${id} leaves keys out`)
+      for (const [key, entry] of Object.entries(strings)) {
+        // Joiners may be empty (Chinese and Japanese join sentences with nothing).
+        if (key.startsWith('punct.')) continue
+        const texts = typeof entry === 'string' ? [entry] : Object.values(entry)
+        for (const text of texts) assert.ok(typeof text === 'string' && text.trim().length > 0, `${id} ${key} is blank`)
+      }
+    }
+  })
+
+  test('every plural entry has every form its language uses', () => {
+    for (const { id } of languages()) {
+      const forms = new Intl.PluralRules(id).resolvedOptions().pluralCategories
+      for (const [key, entry] of Object.entries(LOCALES[id]!.strings)) {
+        if (typeof entry === 'string') continue
+        for (const form of forms) assert.equal(typeof (entry as Record<string, unknown>)[form], 'string', `${id} ${key} has no ${form}`)
+      }
     }
   })
 
@@ -149,7 +160,7 @@ describe('t()', () => {
 
   test('setLanguage takes only a language there is a file for', () => {
     assert.equal(setLanguage('zh-CN'), 'zh-CN')
-    assert.equal(setLanguage('fr'), 'en')
+    assert.equal(setLanguage('it'), 'en')
     assert.equal(setLanguage(42), 'en')
     assert.equal(language(), 'en')
   })
@@ -159,18 +170,23 @@ describe('choosing the language', () => {
   test('a tag or a POSIX locale finds its language', () => {
     for (const tag of ['zh', 'zh-CN', 'zh-cn', 'zh_CN.UTF-8', 'zh-Hans', 'zh-Hans-CN', 'zh-SG', 'zh-Hans-HK']) assert.equal(matchLocale(tag), 'zh-CN', tag)
     for (const tag of ['en', 'en-US', 'en_GB.UTF-8', 'en-AU']) assert.equal(matchLocale(tag), 'en', tag)
+    // Orca's own tags (src/shared/i18n/ui-locale.ts) each find their file.
+    for (const [tag, id] of [['zh', 'zh-CN'], ['zh-Hant', 'zh-Hant'], ['ko', 'ko'], ['ja', 'ja'], ['es', 'es'], ['fr', 'fr'], ['pt', 'pt'], ['pt-BR', 'pt'], ['ru', 'ru'], ['tr', 'tr'], ['de', 'de'], ['de-AT', 'de']]) {
+      assert.equal(matchLocale(tag), id, tag)
+    }
   })
 
-  test('Traditional Chinese and languages without a file find none', () => {
-    for (const tag of ['zh-TW', 'zh-HK', 'zh-MO', 'zh-Hant', 'zh-Hant-TW', 'fr', 'ja-JP', 'C', 'POSIX', '', null, 7]) assert.equal(matchLocale(tag), null, String(tag))
+  test("Traditional Chinese is never Simplified; a language without a file finds none", () => {
+    for (const tag of ['zh-TW', 'zh-HK', 'zh-MO', 'zh-Hant', 'zh-Hant-TW', 'zh_TW.UTF-8']) assert.equal(matchLocale(tag), 'zh-Hant', tag)
+    for (const tag of ['it', 'nl-NL', 'C', 'POSIX', '', null, 7]) assert.equal(matchLocale(tag), null, String(tag))
   })
 
   test('the setting beats Orca, Orca beats the operating system, and English is last', () => {
     assert.equal(chooseLanguage({ setting: 'en', orca: 'zh-CN', os: ['zh-CN'] }), 'en')
     assert.equal(chooseLanguage({ setting: 'zh-CN', orca: 'en-US' }), 'zh-CN')
     assert.equal(chooseLanguage({ setting: AUTO, orca: 'zh-CN', os: ['en'] }), 'zh-CN')
-    assert.equal(chooseLanguage({ setting: AUTO, orca: 'zh-TW', os: ['zh-CN'] }), 'en', "Orca's own language, even one without a file, beats the OS")
-    assert.equal(chooseLanguage({ setting: AUTO, orca: '', os: ['fr_FR.UTF-8', 'zh_CN.UTF-8'] }), 'zh-CN', 'no Orca language: the first OS one with a file')
+    assert.equal(chooseLanguage({ setting: AUTO, orca: 'it', os: ['zh-CN'] }), 'en', "Orca's own language, even one without a file, beats the OS")
+    assert.equal(chooseLanguage({ setting: AUTO, orca: '', os: ['it_IT.UTF-8', 'zh_CN.UTF-8'] }), 'zh-CN', 'no Orca language: the first OS one with a file')
     assert.equal(chooseLanguage({ setting: 'klingon', os: [] }), 'en')
     assert.equal(chooseLanguage(), 'en')
   })
