@@ -89,6 +89,7 @@ export default {
     'cli.notExe': 'The CLI path in settings must be an .exe on Windows, not a script: {path}',
     'cli.cannotRun': 'The CLI path in settings cannot be run: {path}',
     'cli.notFound': 'Could not find the Orca CLI; set its path in Fleet Monitor settings',
+    'cli.notSent': 'Its readings could not be sent to this panel',
     'cli.unexpectedAnswer': 'Unexpected diagnostics answer',
 
     // --- panel (panel/main.mjs) -----------------------------------------------------------------

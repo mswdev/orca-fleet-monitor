@@ -88,7 +88,7 @@ describe('locale files', () => {
       const texts = typeof entry === 'string' ? [entry] : Object.values(entry)
       // Joiners and a few deliberate empties: everything else says something.
       if (key.startsWith('punct.')) continue
-      for (const text of texts) assert.ok(typeof text === 'string', `zh-CN ${key}`)
+      for (const text of texts) assert.ok(typeof text === 'string' && text.trim().length > 0, `zh-CN ${key} is blank`)
     }
   })
 
@@ -110,6 +110,15 @@ describe('locale files', () => {
     for (const level of ['ok', 'busy', 'strained', 'critical', 'unknown']) assert.ok(hasKey(`level.${level}`), level)
     for (const pressure of ['normal', 'warning', 'critical']) assert.ok(hasKey(`pressure.${pressure}`), pressure)
     for (const state of ['connecting', 'online', 'offline']) assert.ok(hasKey(`state.${state}`), state)
+    // Every key built from a template in the code: each family it names has at least one key, and
+    // each English family has the same members in Chinese.
+    const built = new Set<string>()
+    for (const { text } of sources()) for (const m of text.matchAll(/t\(\s*`([a-zA-Z.]+)\.\$\{/g)) built.add(m[1]!)
+    assert.ok(built.size >= 3, [...built].join(', '))
+    for (const family of built) {
+      const members = Object.keys(en).filter((k) => k.startsWith(`${family}.`))
+      assert.ok(members.length > 0, `no keys for ${family}.*`)
+    }
   })
 })
 

@@ -88,6 +88,7 @@ export default {
     'cli.notExe': '在 Windows 上，设置中的 CLI 路径必须是 .exe 文件，而不是脚本：{path}',
     'cli.cannotRun': '无法运行设置中的 CLI 路径：{path}',
     'cli.notFound': '找不到 Orca CLI；请在 Fleet Monitor 的设置中填写它的路径',
+    'cli.notSent': '它的读数无法发送到此面板',
     'cli.unexpectedAnswer': '诊断应答格式异常',
 
     // --- panel (panel/main.mjs) -----------------------------------------------------------------

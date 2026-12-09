@@ -314,6 +314,8 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
     // The CLI's problem, if any, is said in the new language too.
     cli = deps.resolveCli(settings.cliPath)
     lastStatus = null
+    // Every machine judged again, so its health reasons are in the new language at once.
+    activePoller.updateSettings(settings)
     scheduleStatus()
   }
   /** Orca's language, as a panel reports it with its requests. */

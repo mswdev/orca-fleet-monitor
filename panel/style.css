@@ -777,6 +777,10 @@ body {
 .fm-chart {
   min-width: 0;
 }
+/* A peak label at the top of the plot rises above it: room for it under a note's last line. */
+.fm-note + .fm-chart {
+  margin-top: 8px;
+}
 /* With bands, their threshold figures sit in a gutter on the right. */
 .fm-chart--ruled {
   padding-right: 20px;

@@ -159,6 +159,10 @@ export type RemoteProcessLine = {
 type Feed = 'diag' | 'keys' | 'beacon' | 'status'
 type Lane = 'main' | 'probe'
 
+/** The memory reading each lost reading was summed up from, so its summary can be said again
+ *  in another language. */
+const LOST_MEMORY = new WeakMap<LostReading, NonNullable<MachineState['memory']>>()
+
 type Slot = {
   id: string
   name: string
@@ -1019,6 +1023,7 @@ export class FleetPoller {
     if (!memoryElevated(memory, this.settings.health, this.settings.memoryRules)) return
     const lastReadingAt = fromBeacon && slot.offsetMs !== null ? Math.min(now, slot.latest!.t - slot.offsetMs) : (slot.diagAt ?? before.lastSeenAt)
     slot.lost = { how, since: now, lastReadingAt, level: level ?? 'ok', summary: memorySummary(memory) }
+    LOST_MEMORY.set(slot.lost, memory)
     slot.lostDiagSince = null
     this.deps.onMemoryLost?.({ id: slot.id, name: slot.name, ...slot.lost })
   }
@@ -1176,6 +1181,9 @@ export class FleetPoller {
 
   private remerge(slot: Slot, addPoint: boolean): void {
     const now = this.deps.now()
+    // Its last reading in words, in the language now in use (the person may have changed it).
+    const lostMemory = slot.lost ? LOST_MEMORY.get(slot.lost) : undefined
+    if (slot.lost && lostMemory) slot.lost.summary = memorySummary(lostMemory)
     const local = slot.kind === 'local' ? this.deps.localSample() : null
     let pointAt: number | null = null
     if (slot.kind === 'local') {
