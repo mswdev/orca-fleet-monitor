@@ -24,9 +24,19 @@ import { FIRST_VERSIONED, HISTORY_SLOTS, INSTALL_SOURCE, MAX_CORES_DRAWN, SLOT_M
 import { createMotion } from './motion.mjs'
 import { createCardDrag, createOrderStore, inOrder, mergeOrder, moved, revealCard } from './reorder.mjs'
 import { ago, agoShort, duration, fillAgo, gb, loads, pct, share, size, temperature } from './format.mjs'
+import { joinReasons, t } from './i18n.mjs'
 
-/** Where Orca pairs another machine. There is no host call that opens it, so the panel says where. */
+/** Where Orca pairs another machine. There is no host call that opens it, so the panel says where.
+ *  The English path; pairPath() gives it in the language in use. */
 export const PAIR_PATH = 'Settings → Remote Orca servers → Add server'
+const pairPath = () => t('view.pairPath')
+
+/** `text` with its `{name}` placeholder replaced by an element: [before, node, after]. */
+function withNode(text, name, node) {
+  const at = text.indexOf(`{${name}}`)
+  if (at < 0) return [text, node]
+  return [text.slice(0, at) || null, node, text.slice(at + name.length + 2) || null]
+}
 /** The one address the panel opens: its source, from the quiet "Star on GitHub" link. */
 export const REPOSITORY_URL = 'https://github.com/mswdev/orca-fleet-monitor'
 const COPIED_MS = 2_000
@@ -87,7 +97,7 @@ const iconScreen = () =>
 /** One to four bars, so health never relies on colour alone. The reasons that set the level go
  *  in its tooltip and, for screen readers, after the label. */
 function level(health, label, reasons = []) {
-  const why = reasons.join('; ')
+  const why = joinReasons(reasons)
   return h(
     'span',
     { class: 'fm-level', data: { health }, title: why || null },
@@ -113,14 +123,14 @@ function tag(text) {
 function cardAgo(m, now) {
   // Only once there is a reading: a machine merely reached has nothing to be "just now".
   if (m.readingAt === null) return null
-  return since('span', { class: 'fm-card-ago', title: 'When its newest reading came', 'aria-hidden': 'true' }, '{ago:short}', m.readingAt, now)
+  return since('span', { class: 'fm-card-ago', title: t('view.cardAgoTitle'), 'aria-hidden': 'true' }, '{ago:short}', m.readingAt, now)
 }
 
 /** On a card, a small red tag where the machine's Fleet Monitor is behind the newest one in the
  *  fleet; its detail says which and how to update. The card's label says it too. */
 function outdatedTag(m) {
   if (!m.fleetMonitor?.outdated) return null
-  return h('span', { class: 'fm-tag fm-tag--warn', title: 'Fleet Monitor is out of date on this machine', 'aria-hidden': 'true' }, 'Outdated Version')
+  return h('span', { class: 'fm-tag fm-tag--warn', title: t('view.outdatedTitle'), 'aria-hidden': 'true' }, t('view.outdatedTag'))
 }
 
 /** On a card, the version of Orca the machine runs, small at the bottom right: in red when another
@@ -128,7 +138,9 @@ function outdatedTag(m) {
 function cardOrca(m) {
   const o = m.orcaVersion
   if (!o) return null
-  const title = o.outdated ? `Orca ${o.version} is out of date: ${o.newestOn} runs ${o.newest}` : `Orca ${o.version}: none of your machines runs a newer one`
+  const title = o.outdated
+    ? t('view.orcaOutdatedTitle', { version: o.version, newestOn: o.newestOn, newest: o.newest })
+    : t('view.orcaCurrentTitle', { version: o.version })
   return h('span', { class: o.outdated ? 'fm-card-orca fm-card-orca--old' : 'fm-card-orca', title, 'aria-hidden': 'true' }, `Orca ${o.version}`)
 }
 
@@ -149,7 +161,7 @@ function since(tagName, props, template, at, now) {
 }
 
 function coresText(m) {
-  return m.cores ? `${m.cores} ${m.cores === 1 ? 'core' : 'cores'}` : ''
+  return m.cores ? t('view.cores', { count: m.cores }) : ''
 }
 
 function memText(m, spaced) {
@@ -164,37 +176,38 @@ function memSub(m, spaced) {
   return memText(m, spaced)
 }
 
-const PRESSURE_WORD = { warning: 'Warning', critical: 'Critical', normal: 'Normal' }
+/** macOS's pressure level as the memory facts name it: "Warning", "Critical", "Normal". */
+const pressureWord = (level) => t(`view.pressureWord.${level}`)
 
 /** A quiet word when macOS's memory pressure is not normal: yellow (warning) or red (critical). */
 function pressureMarker(m) {
   const level = m.mem.mac?.pressure
   if (level !== 'warning' && level !== 'critical') return null
-  return h('span', { class: 'fm-pressure', data: { health: level === 'critical' ? 'critical' : 'strained' } }, `pressure ${level}`)
+  return h('span', { class: 'fm-pressure', data: { health: level === 'critical' ? 'critical' : 'strained' } }, t('view.pressureMarker', { level: t(`pressure.${level}`) }))
 }
 
 /** Memory for a screen reader, named as the panel names it. */
 function memAria(m) {
-  if (m.mem.pct === null || !m.mem.reliable) return 'memory unknown'
+  if (m.mem.pct === null || !m.mem.reliable) return t('summary.unknown')
   if (m.mem.kind === 'used') {
-    const pressure = m.mem.mac?.pressure && m.mem.mac.pressure !== 'normal' ? `, memory pressure ${m.mem.mac.pressure}` : ''
-    return `RAM ${pct(m.mem.pct)}% used (${gb(m.mem.usedBytes)} of ${gb(m.mem.totalBytes)} GB)${pressure}`
+    const pressure = m.mem.mac?.pressure && m.mem.mac.pressure !== 'normal' ? t('view.aria.pressure', { level: t(`pressure.${m.mem.mac.pressure}`) }) : ''
+    return t('view.aria.ramUsed', { pct: pct(m.mem.pct), used: gb(m.mem.usedBytes), total: gb(m.mem.totalBytes), pressure })
   }
-  if (m.mem.kind === 'pressure') return `memory pressure ${pct(m.mem.pct)}%`
-  return `memory ${pct(m.mem.pct)}%`
+  if (m.mem.kind === 'pressure') return t('summary.pressure', { pct: pct(m.mem.pct) })
+  return t('summary.memory', { pct: pct(m.mem.pct) })
 }
 
 function lastSeenText(m) {
-  return m.lastSeenAt === null ? null : 'Last seen {ago}'
+  return m.lastSeenAt === null ? null : t('view.lastSeen')
 }
 
 // --- overview ----------------------------------------------------------------------------------
 
 function summaryText(fleet) {
-  if (fleet.state === 'loading') return 'Connecting to your machines'
-  if (fleet.state === 'error') return 'Fleet Monitor is not answering'
-  if (fleet.remotes === 0) return fleet.cliError ? 'Cannot use the Orca CLI' : 'Nothing paired yet'
-  return `${fleet.online} of ${fleet.total} online`
+  if (fleet.state === 'loading') return t('view.summary.loading')
+  if (fleet.state === 'error') return t('view.summary.error')
+  if (fleet.remotes === 0) return fleet.cliError ? t('view.summary.cliError') : t('view.summary.nothingPaired')
+  return t('view.summary.online', { online: fleet.online, total: fleet.total })
 }
 
 function overviewHeader(fleet, ui) {
@@ -213,10 +226,10 @@ function overviewHeader(fleet, ui) {
         type: 'button',
         class: 'fm-icon-btn fm-ghost',
         'data-action': 'pair',
-        'aria-label': 'How to pair a machine',
+        'aria-label': t('view.pairButton'),
         'aria-expanded': ui.pairOpen ? 'true' : 'false',
         'aria-controls': 'fm-pair-hint',
-        title: 'How to pair a machine'
+        title: t('view.pairButton')
       },
       iconPlus()
     )
@@ -229,13 +242,7 @@ function pairHint(open) {
     'div',
     { class: 'fm-hint', id: 'fm-pair-hint', 'data-key': 'pair-hint', hidden: !open },
     iconInfo(),
-    h(
-      'p',
-      {},
-      'To watch another computer, pair it with Orca in ',
-      h('strong', {}, PAIR_PATH),
-      '. It shows up here by itself.'
-    )
+    h('p', {}, withNode(t('view.pairHint'), 'path', h('strong', {}, pairPath())))
   )
 }
 
@@ -257,30 +264,39 @@ function currentOf(metricModel) {
 /** "Last reading 2 min ago: memory pressure critical, …", kept current. */
 function lostNote(tagName, className, m, now) {
   const lost = m.lost
-  const template = lost.lastReadingAt === null ? `Last reading: ${lost.summary}` : `Last reading {ago}: ${lost.summary}`
+  const template = lost.lastReadingAt === null ? t('view.lastReading', { summary: lost.summary }) : t('view.lastReadingAgo', { summary: lost.summary })
   const props = { class: className, data: { health: lost.level } }
   return lost.lastReadingAt === null ? h(tagName, props, template) : since(tagName, props, template, lost.lastReadingAt, now)
 }
 
 /** `now` is the worker's clock, as the card's own "Last seen" text uses. */
 function cardAria(m, now) {
-  if (m.status === 'connecting') return `${m.name}, connecting. Open details.`
-  const lost = m.lost ? ` ${m.lost.label} while its memory was elevated. Last reading${m.lost.lastReadingAt === null ? '' : ` ${ago(m.lost.lastReadingAt, now)}`}: ${m.lost.summary}.` : ''
-  if (!m.online) return `${m.name}, offline.${lost}${m.lastSeenAt === null ? '' : ` Last seen ${ago(m.lastSeenAt, now)}.`} Open details.`
+  if (m.status === 'connecting') return t('view.aria.connecting', { name: m.name })
+  const lost = m.lost
+    ? m.lost.lastReadingAt === null
+      ? t('view.aria.lost', { label: m.lost.label, summary: m.lost.summary })
+      : t('view.aria.lostAgo', { label: m.lost.label, ago: ago(m.lost.lastReadingAt, now), summary: m.lost.summary })
+    : ''
+  if (!m.online) {
+    const seen = m.lastSeenAt === null ? '' : t('view.aria.lastSeen', { ago: ago(m.lastSeenAt, now) })
+    return t('view.aria.offline', { name: m.name, lost, seen })
+  }
   const cpu = m.cpu.estimated
     ? m.cpu.pct === null
-      ? 'no CPU estimate'
-      : `CPU about ${pct(m.cpu.pct)}% (estimated, not counted in health)`
+      ? t('view.aria.cpuNoEstimate')
+      : t('view.aria.cpuEstimate', { pct: pct(m.cpu.pct) })
     : m.cpu.pct === null
-      ? 'CPU unknown'
-      : `CPU ${pct(m.cpu.pct)}%`
+      ? t('view.aria.cpuUnknown')
+      : t('view.aria.cpu', { pct: pct(m.cpu.pct) })
   const mem = memAria(m)
-  const why = m.reasons.length > 0 ? ` (${m.reasons.join('; ')})` : ''
-  const outdated = m.fleetMonitor?.outdated ? ' Fleet Monitor is out of date there.' : ''
-  const orca = m.orcaVersion ? ` Orca ${m.orcaVersion.version}${m.orcaVersion.outdated ? `, out of date: ${m.orcaVersion.newestOn} runs ${m.orcaVersion.newest}` : ''}.` : ''
+  const why = m.reasons.length > 0 ? t('view.aria.why', { why: joinReasons(m.reasons) }) : ''
+  const outdated = m.fleetMonitor?.outdated ? t('view.aria.outdated') : ''
+  const o = m.orcaVersion
+  const orca = o ? (o.outdated ? t('view.aria.orcaOutdated', { version: o.version, newestOn: o.newestOn, newest: o.newest }) : t('view.aria.orca', { version: o.version })) : ''
   // As of this draw (each new reading redraws the card), not ticking: a label is not a live region.
-  const fresh = m.readingAt === null ? '' : ` Newest reading ${agoShort(m.readingAt, now)}.`
-  return `${m.name}${m.tag ? ` (${m.tag})` : ''}, ${m.healthLabel}${why}. ${cpu}, ${mem}.${outdated}${orca}${fresh} Open details.`
+  const fresh = m.readingAt === null ? '' : t('view.aria.fresh', { ago: agoShort(m.readingAt, now) })
+  const tagged = m.tag ? t('view.aria.tag', { tag: m.tag }) : ''
+  return t('view.aria.card', { name: m.name, tag: tagged, health: m.healthLabel, why, cpu, mem, outdated, orca, fresh })
 }
 
 /** The card of a machine that stopped answering while its memory was elevated. */
@@ -332,7 +348,7 @@ function card(m, now, drag = { lifted: false, movable: false }) {
     return h(
       'button',
       { ...props, class: 'fm-card fm-card--waiting' },
-      h('span', { class: 'fm-card-head' }, dot(m), h('span', { class: 'fm-name' }, m.name), h('span', { class: 'fm-state' }, 'Connecting…')),
+      h('span', { class: 'fm-card-head' }, dot(m), h('span', { class: 'fm-name' }, m.name), h('span', { class: 'fm-state' }, t('view.connecting'))),
       h('span', { class: 'fm-skel', 'aria-hidden': 'true' }, skeletonMetrics())
     )
   }
@@ -342,10 +358,10 @@ function card(m, now, drag = { lifted: false, movable: false }) {
     return h(
       'button',
       { ...props, class: 'fm-card fm-card--offline' },
-      h('span', { class: 'fm-card-head' }, dot(m), h('span', { class: 'fm-name' }, m.name), h('span', { class: 'fm-state' }, 'Offline')),
+      h('span', { class: 'fm-card-head' }, dot(m), h('span', { class: 'fm-name' }, m.name), h('span', { class: 'fm-state' }, t('view.offline'))),
       seen
         ? since('span', { class: 'fm-card-note' }, seen, m.lastSeenAt, now)
-        : h('span', { class: 'fm-card-note' }, 'Not reached yet')
+        : h('span', { class: 'fm-card-note' }, t('view.notReached'))
     )
   }
   return h(
@@ -365,7 +381,7 @@ function card(m, now, drag = { lifted: false, movable: false }) {
     h(
       'span',
       { class: 'fm-metrics' },
-      metric('CPU', m.cpu.pct, m.cpu.estimated ? (m.cpu.pct === null ? 'no estimate' : 'estimate') : coresText(m), m.cpu.tone, spark(m.cpu, now, 'spark:cpu')),
+      metric('CPU', m.cpu.pct, m.cpu.estimated ? (m.cpu.pct === null ? t('view.noEstimate') : t('view.estimate')) : coresText(m), m.cpu.tone, spark(m.cpu, now, 'spark:cpu')),
       metric(m.mem.label, m.mem.reliable ? m.mem.pct : null, memSub(m, false), m.mem.tone, spark(m.mem, now, 'spark:mem'), pressureMarker(m))
     ),
     cardOrca(m)
@@ -375,7 +391,7 @@ function card(m, now, drag = { lifted: false, movable: false }) {
 function loadingGrid() {
   return h(
     'div',
-    { class: 'fm-grid', role: 'status', 'aria-label': 'Loading machines', 'data-key': 'loading' },
+    { class: 'fm-grid', role: 'status', 'aria-label': t('view.loadingMachines'), 'data-key': 'loading' },
     [1, 2, 3].map(() =>
       h(
         'div',
@@ -398,9 +414,9 @@ function emptyBlock() {
     'div',
     { class: 'fm-empty', 'data-key': 'empty' },
     iconScreen(),
-    h('h2', {}, 'No other machines paired'),
-    h('p', {}, 'Pair another computer that runs Orca to watch its CPU, memory and busiest workspaces from here.'),
-    h('p', { class: 'fm-path' }, PAIR_PATH)
+    h('h2', {}, t('view.empty.title')),
+    h('p', {}, t('view.empty.body')),
+    h('p', { class: 'fm-path' }, pairPath())
   )
 }
 
@@ -410,13 +426,9 @@ function cliProblemBlock(fleet) {
   return h(
     'div',
     { class: 'fm-section fm-message', role: 'alert', 'data-key': 'cli-problem' },
-    h('h2', {}, 'Fleet Monitor cannot use the Orca CLI'),
+    h('h2', {}, t('view.cliProblem.title')),
     h('p', { class: 'fm-error-text' }, fleet.cliError),
-    h(
-      'p',
-      {},
-      'Until it can, it cannot find or read paired machines; this computer is still shown. If Orca’s CLI is somewhere unusual, set its path in Fleet Monitor’s settings.'
-    )
+    h('p', {}, t('view.cliProblem.body'))
   )
 }
 
@@ -424,9 +436,9 @@ function errorBlock(fleet) {
   return h(
     'div',
     { class: 'fm-section fm-message', 'data-key': 'error' },
-    h('h2', {}, 'Fleet Monitor did not answer'),
-    h('p', {}, `Its worker did not answer${fleet.error ? ` (${fleet.error})` : ''}. This panel asks again every few seconds.`),
-    h('button', { type: 'button', class: 'fm-btn fm-ghost', 'data-action': 'reload' }, 'Try again')
+    h('h2', {}, t('view.error.title')),
+    h('p', {}, t('view.error.body', { detail: fleet.error ? t('view.error.detail', { error: fleet.error }) : '' })),
+    h('button', { type: 'button', class: 'fm-btn fm-ghost', 'data-action': 'reload' }, t('view.error.retry'))
   )
 }
 
@@ -448,12 +460,12 @@ function overview(fleet, ui, now) {
   nodes.push(h('p', { class: 'fm-sr', role: 'status', 'aria-live': 'polite', 'data-key': 'order-status' }, ui.orderSpoken))
   if (fleet.remotes === 0) nodes.push(fleet.cliError ? cliProblemBlock(fleet) : emptyBlock())
   else if (fleet.cliError) {
-    nodes.push(h('p', { class: 'fm-notice', role: 'status', 'data-key': 'cli-error' }, `Paired machines cannot be listed or read: ${fleet.cliError}`))
+    nodes.push(h('p', { class: 'fm-notice', role: 'status', 'data-key': 'cli-error' }, t('view.cliErrorNotice', { error: fleet.cliError })))
   }
   if (fleet.omitted > 0) {
     const n = fleet.omitted
     nodes.push(
-      h('p', { class: 'fm-notice', 'data-key': 'omitted' }, `${n} paired ${n === 1 ? 'machine is' : 'machines are'} not shown: their readings would not fit in one answer to this panel.`)
+      h('p', { class: 'fm-notice', 'data-key': 'omitted' }, t('view.omitted', { count: n }))
     )
   }
   const foot = starFoot(fleet, ui)
@@ -489,29 +501,30 @@ function starLink(ui) {
   // One button throughout, so the keyboard's focus stays on it as its words change; the footer
   // announces them. aria-disabled, not disabled: a disabled button drops focus to the page.
   const link = (action, label, more = {}) => h('button', { type: 'button', class: 'fm-foot-link', 'data-action': action, 'data-key': 'star', ...more }, label)
-  if (ui.star === 'done') return link('star', 'Starred on GitHub. Thank you.', { 'aria-disabled': 'true' })
-  if (ui.star === 'busy') return link('star', 'Starring…', { 'aria-disabled': 'true' })
-  if (ui.star === 'failed') return link('star-open', 'Could not star from here. Open it on GitHub')
-  return link('star', 'Star on GitHub')
+  if (ui.star === 'done') return link('star', t('view.star.done'), { 'aria-disabled': 'true' })
+  if (ui.star === 'busy') return link('star', t('view.star.busy'), { 'aria-disabled': 'true' })
+  if (ui.star === 'failed') return link('star-open', t('view.star.failed'))
+  return link('star', t('view.star.idle'))
 }
 
 // --- detail ------------------------------------------------------------------------------------
 
 function detailHeader(m, now, act, tab) {
   let subtitle
-  if (m.status === 'connecting') subtitle = h('p', { class: 'fm-summary' }, 'Connecting…')
+  if (m.status === 'connecting') subtitle = h('p', { class: 'fm-summary' }, t('view.connecting'))
   else if (!m.online) {
-    subtitle = m.lastSeenAt === null ? h('p', { class: 'fm-summary' }, 'Not reached yet') : since('p', { class: 'fm-summary' }, 'Last seen {ago}', m.lastSeenAt, now)
-  } else if (m.updatedAt === null) subtitle = h('p', { class: 'fm-summary' }, m.tier === 'basic' ? 'Basic stats' : 'Waiting for a reading')
-  else subtitle = since('p', { class: 'fm-summary' }, m.tier === 'basic' ? 'Basic stats · updated {ago}' : 'Updated {ago}', m.updatedAt, now)
+    subtitle = m.lastSeenAt === null ? h('p', { class: 'fm-summary' }, t('view.notReached')) : since('p', { class: 'fm-summary' }, t('view.lastSeen'), m.lastSeenAt, now)
+  } else if (m.updatedAt === null) subtitle = h('p', { class: 'fm-summary' }, m.tier === 'basic' ? t('view.basicStats') : t('view.waiting'))
+  else subtitle = since('p', { class: 'fm-summary' }, m.tier === 'basic' ? t('view.basicUpdated') : t('view.updated'), m.updatedAt, now)
+  const why = joinReasons(m.reasons)
   const reasons =
-    m.online && m.reasons.length > 0 ? h('p', { class: 'fm-summary fm-reasons', data: { health: m.health }, title: m.reasons.join('; ') }, `${m.healthLabel}: ${m.reasons.join('; ')}`) : null
+    m.online && m.reasons.length > 0 ? h('p', { class: 'fm-summary fm-reasons', data: { health: m.health }, title: why }, t('view.reasons', { level: m.healthLabel, why })) : null
   return h(
     'header',
     { class: 'fm-top fm-top--detail', 'data-key': `detail-top:${m.id}` },
     h(
       'button',
-      { type: 'button', class: 'fm-icon-btn fm-ghost fm-back', 'data-action': 'back', 'aria-label': 'Back to all machines', title: 'Back' },
+      { type: 'button', class: 'fm-icon-btn fm-ghost fm-back', 'data-action': 'back', 'aria-label': t('view.backLabel'), title: t('view.back') },
       iconBack()
     ),
     h(
@@ -521,7 +534,7 @@ function detailHeader(m, now, act, tab) {
       subtitle,
       reasons
     ),
-    m.online ? level(m.health, m.healthLabel) : m.lost ? level(m.lost.level, m.lost.label) : h('span', { class: 'fm-state' }, m.status === 'connecting' ? 'Connecting…' : 'Offline'),
+    m.online ? level(m.health, m.healthLabel) : m.lost ? level(m.lost.level, m.lost.label) : h('span', { class: 'fm-state' }, m.status === 'connecting' ? t('view.connecting') : t('view.offline')),
     act?.tabs ? segControl(m.name, tab) : null
   )
 }
@@ -530,11 +543,8 @@ function detailHeader(m, now, act, tab) {
  *  its memory was elevated, with its last reading. */
 function lostSection(m, now) {
   const lost = m.lost
-  const heading = lost.how === 'stale' ? `${m.name}’s readings stopped` : `${m.name} stopped answering`
-  const why =
-    lost.how === 'stale'
-      ? 'Orca still reaches it, but Fleet Monitor’s readings from it stopped arriving while its memory was short. It may be running out of memory.'
-      : 'It stopped answering while its memory was short. It may have run out of memory and locked up.'
+  const heading = t(lost.how === 'stale' ? 'view.lost.staleTitle' : 'view.lost.goneTitle', { name: m.name })
+  const why = t(lost.how === 'stale' ? 'view.lost.staleWhy' : 'view.lost.goneWhy')
   return h(
     'section',
     { class: 'fm-section fm-lost', role: 'status', data: { health: lost.level }, 'data-key': 'lost' },
@@ -558,20 +568,20 @@ function chart(metricModel, what, label, now, key) {
     'div',
     { class: metricModel.rule ? 'fm-chart fm-chart--ruled' : 'fm-chart' },
     chartSlot(
-      { kind: 'detail', frame, rule: metricModel.rule, label, peak, range: true, scrub: `${what}, minute by minute`, current: currentOf(metricModel) },
+      { kind: 'detail', frame, rule: metricModel.rule, label, peak, range: true, scrub: t('view.chart.scrub', { what }), current: currentOf(metricModel) },
       { class: 'fm-plot', 'data-key': key }
     ),
-    h('div', { class: 'fm-xaxis', 'aria-hidden': 'true' }, h('span', {}, '-30m'), h('span', {}, '-15m'), h('span', {}, 'now'))
+    h('div', { class: 'fm-xaxis', 'aria-hidden': 'true' }, h('span', {}, t('view.axis.30')), h('span', {}, t('view.axis.15')), h('span', {}, t('view.axis.now')))
   )
 }
 
 function statsText(stats) {
-  return stats ? `avg ${pct(stats.avg)}% · peak ${pct(stats.peak)}%` : 'no history yet'
+  return stats ? t('view.stats', { avg: pct(stats.avg), peak: pct(stats.peak) }) : t('view.noHistory')
 }
 
 function chartLabel(what, value, stats) {
-  const now = value === null ? 'now unknown' : `now ${pct(value)}%`
-  return `${what} over the last 30 minutes: ${now}${stats ? `, average ${pct(stats.avg)}%, peak ${pct(stats.peak)}%` : ''}`
+  const now = value === null ? t('view.chart.nowUnknown') : t('view.chart.now', { pct: pct(value) })
+  return t('view.chart.label', { what, now, stats: stats ? t('view.chart.stats', { avg: pct(stats.avg), peak: pct(stats.peak) }) : '' })
 }
 
 /** Bars per row: past this, a group's cores wrap onto more rows (a 128-core server is four rows
@@ -586,14 +596,14 @@ function chunk(values, size) {
 
 function cores(groups) {
   const total = groups.reduce((n, g) => n + g.values.length, 0)
-  const note = groups.length > 1 && groups.every((g) => g.short) ? groups.map((g) => `${g.values.length}${g.short}`).join(' + ') : `${total} cores`
+  const note = groups.length > 1 && groups.every((g) => g.short) ? groups.map((g) => `${g.values.length}${g.short}`).join(' + ') : t('view.cores', { count: total })
   const dense = total > 24
   // Every group gets the same number of rows, so bars keep one width across groups.
   const rowCount = Math.max(1, Math.ceil(total / CORES_PER_ROW))
   return h(
     'div',
     { class: 'fm-cores' },
-    h('div', { class: 'fm-section-head fm-cores-head' }, h('h3', {}, 'Per core'), h('span', { class: 'fm-sub fm-sub--xs' }, note)),
+    h('div', { class: 'fm-section-head fm-cores-head' }, h('h3', {}, t('view.perCore')), h('span', { class: 'fm-sub fm-sub--xs' }, note)),
     h(
       'div',
       { class: 'fm-core-groups' },
@@ -608,7 +618,7 @@ function cores(groups) {
             {
               class: rowCount > 1 ? 'fm-core-rows fm-core-rows--multi' : 'fm-core-rows',
               role: 'img',
-              'aria-label': `${g.label} load: ${g.values.map((v) => `${Math.round(v)}%`).join(', ')}`
+              'aria-label': t('view.coreLoad', { label: g.label, values: g.values.map((v) => `${Math.round(v)}%`).join(t('punct.comma')) })
             },
             chunk(g.values, perRow).map((row, r) =>
               h(
@@ -632,25 +642,23 @@ function estimateNote(m) {
   return h(
     'p',
     { class: 'fm-note' },
-    m.cpu.pct === null
-      ? 'No estimate: this machine reports no load average (Windows does not have one). Its health is judged on memory.'
-      : 'Estimated from the load average, not measured, so it does not count towards health; this machine is judged on memory.'
+    m.cpu.pct === null ? t('view.estimateNote.none') : t('view.estimateNote.load')
   )
 }
 
 function cpuSection(m, now) {
-  const sub = [coresText(m), m.cpu.estimated ? (m.cpu.pct === null ? 'no estimate' : 'estimate') : ''].filter(Boolean).join(' · ')
+  const sub = [coresText(m), m.cpu.estimated ? (m.cpu.pct === null ? t('view.noEstimate') : t('view.estimate')) : ''].filter(Boolean).join(' · ')
   return h(
     'section',
     { class: 'fm-section', data: { tone: m.cpu.tone }, 'aria-label': 'CPU', 'data-key': 'cpu' },
     h('div', { class: 'fm-section-head' }, h('h2', {}, 'CPU'), sub ? h('span', { class: 'fm-sub' }, sub) : null),
     h('div', { class: 'fm-reading' }, big(m.cpu.pct, true), h('span', { class: 'fm-sub' }, statsText(m.cpu.stats))),
     estimateNote(m),
-    chart(m.cpu, m.cpu.estimated ? 'CPU estimate' : 'CPU', chartLabel(m.cpu.estimated ? 'CPU estimate' : 'CPU', m.cpu.pct, m.cpu.stats), now, 'chart:cpu'),
+    chart(m.cpu, m.cpu.estimated ? t('view.cpuEstimate') : 'CPU', chartLabel(m.cpu.estimated ? t('view.cpuEstimate') : 'CPU', m.cpu.pct, m.cpu.stats), now, 'chart:cpu'),
     m.cpu.groups
       ? cores(m.cpu.groups)
       : m.cpu.coresHidden > 0
-        ? h('p', { class: 'fm-note', 'data-key': 'cores-hidden' }, `Per-core load is not drawn above ${MAX_CORES_DRAWN} cores.`)
+        ? h('p', { class: 'fm-note', 'data-key': 'cores-hidden' }, t('view.coresHidden', { max: MAX_CORES_DRAWN }))
         : null
   )
 }
@@ -666,24 +674,24 @@ function rate(value) {
 function macRows(m) {
   const mac = m.mem.mac
   const swapNote = [
-    mac.swapTotalBytes !== null ? `of ${size(mac.swapTotalBytes)}` : '',
-    mac.swapInsPerSec || mac.swapOutsPerSec ? `${rate(mac.swapInsPerSec)} in · ${rate(mac.swapOutsPerSec)} out pages/s` : ''
+    mac.swapTotalBytes !== null ? t('view.of', { size: size(mac.swapTotalBytes) }) : '',
+    mac.swapInsPerSec || mac.swapOutsPerSec ? t('view.swapRates', { in: rate(mac.swapInsPerSec), out: rate(mac.swapOutsPerSec) }) : ''
   ]
     .filter(Boolean)
     .join(' · ')
   const level = mac.pressure
   const pressureValue = [
-    level ? h('span', { class: 'fm-pressure-value', data: { health: level === 'critical' ? 'critical' : level === 'warning' ? 'strained' : 'ok' } }, PRESSURE_WORD[level]) : null,
+    level ? h('span', { class: 'fm-pressure-value', data: { health: level === 'critical' ? 'critical' : level === 'warning' ? 'strained' : 'ok' } }, pressureWord(level)) : null,
     level && mac.availablePct !== null ? ' · ' : null,
-    mac.availablePct !== null ? `${pct(mac.availablePct)}% available` : null
+    mac.availablePct !== null ? t('view.available', { pct: pct(mac.availablePct) }) : null
   ]
   const rows = [
-    { k: 'App memory', v: size(mac.appBytes) },
-    { k: 'Wired', v: size(mac.wiredBytes) },
-    { k: 'Compressed', v: size(mac.compressedBytes) },
-    { k: 'Cached files', v: size(mac.cachedBytes) },
-    { k: 'Swap used', v: size(mac.swapUsedBytes), note: swapNote },
-    { k: 'Memory pressure', v: level || mac.availablePct !== null ? pressureValue : '–' }
+    { k: t('view.mac.app'), v: size(mac.appBytes) },
+    { k: t('view.mac.wired'), v: size(mac.wiredBytes) },
+    { k: t('view.mac.compressed'), v: size(mac.compressedBytes) },
+    { k: t('view.mac.cached'), v: size(mac.cachedBytes) },
+    { k: t('view.mac.swap'), v: size(mac.swapUsedBytes), note: swapNote },
+    { k: t('view.mac.pressure'), v: level || mac.availablePct !== null ? pressureValue : '–' }
   ]
   return h('dl', { class: 'fm-facts fm-mem-facts', 'data-key': 'mem-facts' }, rows.map(factRow))
 }
@@ -692,23 +700,18 @@ function macRows(m) {
 function winRows(m) {
   const w = m.mem.win
   const rows = [
-    { k: 'In use', v: size(w.inUseBytes) },
-    { k: 'Available', v: size(w.availableBytes) },
-    { k: 'Committed', v: size(w.committedBytes), note: w.committedBytes !== null && w.commitLimitBytes !== null ? `of ${size(w.commitLimitBytes)}` : '' },
-    { k: 'Cached', v: size(w.cachedBytes) },
-    { k: 'Paged pool', v: size(w.pagedPoolBytes) },
-    { k: 'Non-paged pool', v: size(w.nonPagedPoolBytes) }
+    { k: t('view.win.inUse'), v: size(w.inUseBytes) },
+    { k: t('view.win.available'), v: size(w.availableBytes) },
+    { k: t('view.win.committed'), v: size(w.committedBytes), note: w.committedBytes !== null && w.commitLimitBytes !== null ? t('view.of', { size: size(w.commitLimitBytes) }) : '' },
+    { k: t('view.win.cached'), v: size(w.cachedBytes) },
+    { k: t('view.win.paged'), v: size(w.pagedPoolBytes) },
+    { k: t('view.win.nonPaged'), v: size(w.nonPagedPoolBytes) }
   ]
   return h('dl', { class: 'fm-facts fm-mem-facts', 'data-key': 'mem-facts' }, rows.map(factRow))
 }
 
-const PRESSURE_NOTES = {
-  install: 'Installing Fleet Monitor on that machine adds real RAM usage, swap and pressure.',
-  enable: 'Turning Fleet Monitor on there adds real RAM usage, swap and pressure.',
-  quiet: 'Real RAM usage, swap and pressure show here once Fleet Monitor’s readings arrive from there.',
-  update: 'Updating Fleet Monitor there to 1.1 or later adds real RAM usage, swap and pressure.',
-  own: 'This Mac’s own memory reading is not available right now.'
-}
+/** Why a machine shows memory pressure rather than RAM in use: install, enable, quiet, update, own. */
+const pressureNote = (why) => t(`view.pressureNote.${why}`)
 
 function memorySection(m, now, suggest = null) {
   const value = m.mem.reliable ? m.mem.pct : null
@@ -716,21 +719,21 @@ function memorySection(m, now, suggest = null) {
   const used = m.mem.kind === 'used' || Boolean(m.mem.win)
   // With the install row on screen, it says what installing adds; the note does not repeat it.
   const note =
-    m.mem.kind === 'pressure' && m.mem.pressureNote ? (m.mem.pressureNote === 'install' && m.install ? '' : PRESSURE_NOTES[m.mem.pressureNote]) : null
+    m.mem.kind === 'pressure' && m.mem.pressureNote ? (m.mem.pressureNote === 'install' && m.install ? '' : pressureNote(m.mem.pressureNote)) : null
   return h(
     'section',
     { class: 'fm-section', data: { tone: m.mem.tone }, 'aria-label': m.mem.label, 'data-key': 'memory' },
     h('div', { class: 'fm-section-head' }, h('h2', {}, m.mem.label), h('span', { class: 'fm-sub' }, memSub(m, true))),
-    h('div', { class: 'fm-reading' }, big(value, true), used ? h('span', { class: 'fm-sub' }, 'used') : null, h('span', { class: 'fm-sub' }, statsText(m.mem.stats))),
+    h('div', { class: 'fm-reading' }, big(value, true), used ? h('span', { class: 'fm-sub' }, t('view.used')) : null, h('span', { class: 'fm-sub' }, statsText(m.mem.stats))),
     suggestLine(suggest),
-    note !== null ? h('p', { class: 'fm-note', 'data-key': 'pressure-note' }, `Memory pressure as Orca reads it, not RAM in use.${note ? ` ${note}` : ''}`) : null,
+    note !== null ? h('p', { class: 'fm-note', 'data-key': 'pressure-note' }, `${t('view.pressureAsOrca')}${note ? `${t('punct.sentence')}${note}` : ''}`) : null,
     m.mem.kind === 'unavailable'
-      ? h('p', { class: 'fm-note', 'data-key': 'unavailable-note' }, 'Memory unavailable: Orca reports only free memory for this machine right now, which is neither RAM in use nor memory pressure, so it is not shown or judged.')
+      ? h('p', { class: 'fm-note', 'data-key': 'unavailable-note' }, t('view.memUnavailable'))
       : null,
     used && m.mem.carriedSec !== null
-      ? h('p', { class: 'fm-note', 'data-key': 'carried-note' }, `Some of these figures are ${m.mem.carriedSec} s old: reading them on that Mac failed.`)
+      ? h('p', { class: 'fm-note', 'data-key': 'carried-note' }, t('view.carried', { sec: m.mem.carriedSec }))
       : null,
-    chart(m.mem, used ? 'RAM used' : m.mem.label, chartLabel(used ? 'RAM used' : m.mem.label, value, m.mem.stats), now, 'chart:mem'),
+    chart(m.mem, used ? t('view.ramUsed') : m.mem.label, chartLabel(used ? t('view.ramUsed') : m.mem.label, value, m.mem.stats), now, 'chart:mem'),
     used && m.mem.mac ? macRows(m) : null,
     m.mem.win ? winRows(m) : null
   )
@@ -739,17 +742,17 @@ function memorySection(m, now, suggest = null) {
 function workspacesSection(m) {
   return h(
     'section',
-    { class: 'fm-section', 'aria-label': 'Top workspaces', 'data-key': 'workspaces' },
-    h('h2', {}, 'Top workspaces'),
-    h('div', { class: 'fm-ws-head', 'aria-hidden': 'true' }, h('span', {}, 'Workspace'), h('span', {}, 'CPU'), h('span', {}, 'Memory')),
+    { class: 'fm-section', 'aria-label': t('view.ws.title'), 'data-key': 'workspaces' },
+    h('h2', {}, t('view.ws.title')),
+    h('div', { class: 'fm-ws-head', 'aria-hidden': 'true' }, h('span', {}, t('view.ws.workspace')), h('span', {}, 'CPU'), h('span', {}, t('view.ws.memory'))),
     h(
       'ol',
       { class: 'fm-ws-list' },
       m.workspaces.map((w) =>
         h(
           'li',
-          { class: 'fm-ws', 'data-key': `ws:${w.id}`, 'data-flip': '', 'aria-label': `${w.name}: CPU ${share(w.cpuPct)}, memory ${size(w.memBytes)}` },
-          h('span', { class: 'fm-ws-name', title: w.repo ? `${w.name} (${w.repo})` : w.name }, w.name),
+          { class: 'fm-ws', 'data-key': `ws:${w.id}`, 'data-flip': '', 'aria-label': t('view.ws.aria', { name: w.name, cpu: share(w.cpuPct), mem: size(w.memBytes) }) },
+          h('span', { class: 'fm-ws-name', title: w.repo ? t('view.ws.repo', { name: w.name, repo: w.repo }) : w.name }, w.name),
           h('span', { class: 'fm-ws-cpu' }, share(w.cpuPct)),
           h('span', { class: 'fm-ws-mem' }, size(w.memBytes)),
           h('span', { class: 'fm-ws-bar', 'aria-hidden': 'true' }, h('span', { style: { width: `${Math.min(100, Math.max(2, w.cpuPct))}%` } }))
@@ -759,16 +762,9 @@ function workspacesSection(m) {
   )
 }
 
-const INSTALL_TEXT = {
-  absent: 'Install Fleet Monitor on this machine for measured CPU, activity and processes',
-  installed: 'Fleet Monitor is installed on this machine but not running',
-  quiet: 'Fleet Monitor runs on this machine, but its readings are not arriving'
-}
-/** On a Mac, installing it also replaces Orca's memory pressure figure with RAM in use. */
-const INSTALL_TEXT_MAC = {
-  ...INSTALL_TEXT,
-  absent: 'Install Fleet Monitor on this machine for real RAM usage, activity and processes'
-}
+/** The install row's words: absent, installed, quiet. On a Mac, installing it also replaces Orca's
+ *  memory pressure figure with RAM in use, so its "absent" says so. */
+const installText = (reason, mac) => t(mac && reason === 'absent' ? 'view.install.absentMac' : `view.install.${reason}`)
 
 /** The install row's body, drawn closed too (hidden) so the toggle's aria-controls names it. One
  *  install row is shown at a time, so its id is fixed: a machine id is remote text. */
@@ -778,13 +774,13 @@ function installBody(m, ui, open) {
   const hint = m.install
   const props = { class: 'fm-install-body', id: INSTALL_BODY_ID, hidden: !open }
   if (hint.reason === 'installed') {
-    return h('div', props, h('p', {}, 'Turn it on in Orca’s plugin settings on that machine. Full detail appears here within about half a minute.'))
+    return h('div', props, h('p', {}, t('view.install.installedBody')))
   }
   if (hint.reason === 'quiet') {
     return h(
       'div',
       props,
-      h('p', {}, 'Its “Publish this machine’s readings” setting may be off. Turn it on in Fleet Monitor’s settings on that machine.')
+      h('p', {}, t('view.install.quietBody'))
     )
   }
   if (!hint.command) {
@@ -792,21 +788,13 @@ function installBody(m, ui, open) {
     return h(
       'div',
       props,
-      h(
-        'p',
-        {},
-        `This machine’s name cannot be put in a command safely, so none is offered. On this computer, run ${hint.launcher ?? 'orca'} environment list to find its id, then ${hint.launcher ?? 'orca'} plugin install ${INSTALL_SOURCE} --environment=<that id>.`
-      )
+      h('p', {}, t('view.install.noCommand', { launcher: hint.launcher ?? 'orca', source: INSTALL_SOURCE }))
     )
   }
   return h(
     'div',
     props,
-    h(
-      'p',
-      {},
-      'Run this here, on this computer. Orca lists what Fleet Monitor would be allowed to do and prints the command that approves it; nothing is installed until you run that one.'
-    ),
+    h('p', {}, t('view.install.run')),
     commandBox(m, ui, hint.command)
   )
 }
@@ -829,16 +817,16 @@ function commandBox(m, ui, command) {
       ),
       h(
         'button',
-        { type: 'button', class: 'fm-copy fm-ghost', 'data-action': 'copy', 'data-id': m.id, 'aria-label': copied ? 'Copied' : 'Copy the command' },
-        copied ? 'Copied' : 'Copy'
+        { type: 'button', class: 'fm-copy fm-ghost', 'data-action': 'copy', 'data-id': m.id, 'aria-label': copied ? t('view.copy.copied') : t('view.copy.label') },
+        copied ? t('view.copy.copied') : t('view.copy.button')
       )
     ),
-    failed ? h('p', { class: 'fm-note' }, 'Copying did not work here. The command is selected: press ⌘C or Ctrl+C.') : null,
+    failed ? h('p', { class: 'fm-note' }, t('view.copy.failedNote')) : null,
     // Present before anything is copied, so the change is announced.
     h(
       'p',
       { class: 'fm-sr', role: 'status', 'aria-live': 'polite', 'data-key': 'copy-status' },
-      copied ? 'Command copied' : failed ? 'Copying did not work. The command is selected.' : ''
+      copied ? t('view.copy.done') : failed ? t('view.copy.failed') : ''
     )
   ]
 }
@@ -851,16 +839,16 @@ function commandBox(m, ui, command) {
 function versionWarning(m, ui) {
   const fm = m.fleetMonitor
   if (!fm?.outdated || !fm.newest) return null
-  const runs = fm.version ? `Fleet Monitor ${fm.version}` : `a Fleet Monitor older than ${FIRST_VERSIONED}`
-  const where = m.local ? 'This computer runs' : 'This machine runs'
+  const runs = fm.version ? t('view.version.runs', { version: fm.version }) : t('view.version.runsOld', { first: FIRST_VERSIONED })
+  const params = { runs, newestOn: fm.newestOn ?? t('view.version.anotherMachine'), newest: fm.newest }
   return h(
     'section',
-    { class: 'fm-section fm-version-warn', 'aria-label': 'Fleet Monitor out of date', 'data-key': 'version-warn' },
-    h('h2', {}, 'Fleet Monitor is out of date here'),
-    h('p', {}, `${where} ${runs}; ${fm.newestOn ?? 'another machine'} runs ${fm.newest}. Update it so every machine reports the same readings.`),
+    { class: 'fm-section fm-version-warn', 'aria-label': t('view.version.label'), 'data-key': 'version-warn' },
+    h('h2', {}, t('view.version.title')),
+    h('p', {}, t(m.local ? 'view.version.local' : 'view.version.remote', params)),
     fm.update
       ? commandBox(m, ui, fm.update)
-      : h('p', { class: 'fm-note' }, m.local ? 'Update it from Orca’s plugin settings on this computer.' : 'Update it from Orca’s plugin settings on that machine.')
+      : h('p', { class: 'fm-note' }, t(m.local ? 'view.version.updateLocal' : 'view.version.updateRemote'))
   )
 }
 
@@ -880,7 +868,7 @@ function installRow(m, ui) {
         'aria-controls': INSTALL_BODY_ID
       },
       iconDownload(),
-      h('span', { class: 'fm-install-text' }, (m.install.mac ? INSTALL_TEXT_MAC : INSTALL_TEXT)[m.install.reason]),
+      h('span', { class: 'fm-install-text' }, installText(m.install.reason, m.install.mac)),
       iconChevron()
     ),
     installBody(m, ui, open)
@@ -891,17 +879,18 @@ function factRow(f) {
   return h('div', { class: 'fm-fact' }, h('dt', {}, f.k), h('dd', {}, f.v, f.note ? h('span', { class: 'fm-fact-note' }, f.note) : null))
 }
 
-function factsSection(title, facts) {
+/** `id` keys the section ("System", "Last known") whatever the language its title is in. */
+function factsSection(id, title, facts) {
   return h(
     'section',
-    { class: 'fm-section', 'aria-label': title, 'data-key': `facts:${title}` },
+    { class: 'fm-section', 'aria-label': title, 'data-key': `facts:${id}` },
     h('h2', {}, title),
     h('dl', { class: 'fm-facts' }, facts.map(factRow))
   )
 }
 
 function chipLabel(m) {
-  return m.platform === 'darwin' && /apple/i.test(m.chip ?? '') ? 'Chip' : 'CPU'
+  return m.platform === 'darwin' && /apple/i.test(m.chip ?? '') ? t('view.chip') : 'CPU'
 }
 
 /** The CPU's and the GPU's temperature, in °C or, with the setting on, °F. A Windows machine's
@@ -909,41 +898,47 @@ function chipLabel(m) {
  *  whose sensors are off (Apple silicon) has its row, with a dash; a figure the machine does not
  *  report has none. */
 function tempFacts(m, fahrenheit) {
-  const t = m.temp
-  if (!t) return []
+  const temp = m.temp
+  if (!temp) return []
   const facts = []
-  if (t.cpuC !== null) facts.push(t.cpuZone ? { k: 'Thermal zone', v: temperature(t.cpuC, fahrenheit), note: 'ACPI, may not be the CPU' } : { k: 'CPU temperature', v: temperature(t.cpuC, fahrenheit) })
-  if (t.gpuC !== null || t.gpuOff) facts.push({ k: 'GPU temperature', v: temperature(t.gpuC, fahrenheit), note: t.gpuOff ? 'idle' : '' })
+  if (temp.cpuC !== null) {
+    facts.push(
+      temp.cpuZone
+        ? { k: t('view.temp.zone'), v: temperature(temp.cpuC, fahrenheit), note: t('view.temp.zoneNote') }
+        : { k: t('view.temp.cpu'), v: temperature(temp.cpuC, fahrenheit) }
+    )
+  }
+  if (temp.gpuC !== null || temp.gpuOff) facts.push({ k: t('view.temp.gpu'), v: temperature(temp.gpuC, fahrenheit), note: temp.gpuOff ? t('view.temp.idle') : '' })
   return facts
 }
 
 function systemFacts(m, fahrenheit) {
   const facts = []
   if (m.tier === 'basic') {
-    if (m.cores) facts.push({ k: 'Cores', v: String(m.cores) })
+    if (m.cores) facts.push({ k: t('view.fact.cores'), v: String(m.cores) })
   } else if (m.chip) facts.push({ k: chipLabel(m), v: m.chip })
   if (m.load) {
     const full = m.load.five !== null && m.load.fifteen !== null
-    facts.push({ k: 'Load avg', v: loads(m.load), note: full ? '1m · 5m · 15m' : '1m' })
+    facts.push({ k: t('view.fact.load'), v: loads(m.load), note: full ? t('view.fact.loadFull') : t('view.fact.loadOne') })
   }
   facts.push(...tempFacts(m, fahrenheit))
-  if (m.uptimeSec !== null) facts.push({ k: 'Uptime', v: duration(m.uptimeSec) })
-  if (m.orca) facts.push({ k: 'Orca itself', v: `${share(m.orca.cpuPct)} CPU · ${size(m.orca.memBytes)}` })
+  if (m.uptimeSec !== null) facts.push({ k: t('view.fact.uptime'), v: duration(m.uptimeSec) })
+  if (m.orca) facts.push({ k: t('view.fact.orcaItself'), v: t('view.fact.orcaUse', { cpu: share(m.orca.cpuPct), mem: size(m.orca.memBytes) }) })
   const orca = m.orcaVersion
   if (orca) {
     facts.push({
-      k: 'Orca version',
+      k: t('view.fact.orcaVersion'),
       v: orca.outdated ? h('span', { class: 'fm-version-old' }, orca.version) : orca.version,
-      note: orca.outdated ? `out of date · ${orca.newest} on ${orca.newestOn}` : ''
+      note: orca.outdated ? t('view.fact.orcaOutdated', { newest: orca.newest, newestOn: orca.newestOn }) : ''
     })
   }
   const fm = m.fleetMonitor
   if (fm) {
-    const version = fm.version ?? (fm.legacy ? `older than ${FIRST_VERSIONED}` : 'not known')
+    const version = fm.version ?? (fm.legacy ? t('view.fact.olderThan', { first: FIRST_VERSIONED }) : t('view.fact.notKnown'))
     facts.push({
       k: 'Fleet Monitor',
       v: fm.outdated ? h('span', { class: 'fm-version-old' }, version) : version,
-      note: fm.outdated ? `out of date · ${fm.newest} is newest` : ''
+      note: fm.outdated ? t('view.fact.fmOutdated', { newest: fm.newest }) : ''
     })
   }
   return facts
@@ -962,10 +957,10 @@ function offlineSection(m, ui, now) {
       h(
         'div',
         { class: 'fm-offline-text' },
-        h('h2', {}, `${m.name} is offline`),
+        h('h2', {}, t('view.offlineSection.title', { name: m.name })),
         seen
-          ? since('p', {}, 'Last seen {ago}. Live charts come back as soon as it reconnects.', m.lastSeenAt, now)
-          : h('p', {}, 'Orca has not reached it since Fleet Monitor started. Live charts start as soon as it answers.'),
+          ? since('p', {}, t('view.offlineSection.seen'), m.lastSeenAt, now)
+          : h('p', {}, t('view.offlineSection.never')),
         m.error ? h('p', { class: 'fm-error-text' }, m.error) : null
       )
     ),
@@ -973,7 +968,7 @@ function offlineSection(m, ui, now) {
       'button',
       // aria-disabled, not disabled: a disabled button drops keyboard focus to the page.
       { type: 'button', class: 'fm-btn fm-ghost', 'data-action': 'retry', 'data-id': m.id, 'aria-disabled': retrying ? 'true' : null },
-      retrying ? 'Retrying…' : 'Retry connection'
+      retrying ? t('view.offlineSection.retrying') : t('view.offlineSection.retry')
     )
   )
 }
@@ -986,7 +981,7 @@ function lastKnownFacts(m) {
     facts.push({ k: m.mem.label, v: mem ? `${pct(m.lastKnown.memPct)}% · ${mem}` : `${pct(m.lastKnown.memPct)}%` })
   }
   if (m.chip) facts.push({ k: chipLabel(m), v: m.chip })
-  if (m.orcaVersion) facts.push({ k: 'Orca version', v: m.orcaVersion.version })
+  if (m.orcaVersion) facts.push({ k: t('view.fact.orcaVersion'), v: m.orcaVersion.version })
   return facts
 }
 
@@ -1018,12 +1013,12 @@ function detail(m, ui, now, act, list, fahrenheit) {
     // Why part of this tab is missing (a Windows machine whose PowerShell cannot run the reader).
     if (act?.notice) sections.push(h('p', { class: 'fm-notice', 'data-key': 'activity-notice' }, act.notice))
   } else if (m.status === 'connecting') {
-    sections.push(h('section', { class: 'fm-section fm-skel', 'aria-label': 'Connecting', 'data-key': 'waiting' }, skeletonMetrics()))
+    sections.push(h('section', { class: 'fm-section fm-skel', 'aria-label': t('view.connectingLabel'), 'data-key': 'waiting' }, skeletonMetrics()))
   } else if (!m.online) {
     if (m.lost) sections.push(lostSection(m, now))
     sections.push(offlineSection(m, ui, now))
     const facts = lastKnownFacts(m)
-    if (facts.length > 0) sections.push(factsSection('Last known', facts))
+    if (facts.length > 0) sections.push(factsSection('Last known', t('view.lastKnown'), facts))
   } else {
     if (m.lost) sections.push(lostSection(m, now))
     if (warning) sections.push(warning)
@@ -1031,7 +1026,7 @@ function detail(m, ui, now, act, list, fahrenheit) {
     if (m.workspaces.length > 0) sections.push(workspacesSection(m))
     if (m.install) sections.push(installRow(m, ui))
     const facts = systemFacts(m, fahrenheit)
-    if (facts.length > 0) sections.push(factsSection('System', facts))
+    if (facts.length > 0) sections.push(factsSection('System', t('view.system'), facts))
     if (act?.notice) sections.push(h('p', { class: 'fm-notice', 'data-key': 'activity-notice' }, act.notice))
   }
   const panel = act?.tabs ? { role: 'tabpanel', id: TAB_PANEL_ID, 'aria-labelledby': TAB_IDS[tab] } : {}
@@ -1188,8 +1183,8 @@ export function mountFleetView(
   }
 
   function drawOnce() {
-    const t = workerNow()
-    fleet = toFleet(view, t)
+    const workerAt = workerNow()
+    fleet = toFleet(view, workerAt)
     if (ui.nav.view === 'detail' && fleet.state === 'live' && !fleet.machines.some((m) => m.id === ui.nav.id)) {
       ui.nav = { view: 'overview', id: null }
       resetActivity()
@@ -1198,7 +1193,7 @@ export function mountFleetView(
     let act = null
     let list = null
     if (machine) {
-      act = toActivityModel({ machine, list: ui.lists.get(machine.id), ui: { sort: ui.sort, query: ui.query }, now: t })
+      act = toActivityModel({ machine, list: ui.lists.get(machine.id), ui: { sort: ui.sort, query: ui.query }, now: workerAt })
       if (!act.tabs) ui.tab = 'overview'
       if (ui.tab === 'activity' && act.processes) {
         ui.sortShown = act.processes.sort
@@ -1210,7 +1205,7 @@ export function mountFleetView(
     screen = next
     if (same) motion.measure(root)
     root.dataset.screen = machine ? 'detail' : 'overview'
-    morphChildren(root, machine ? detail(machine, ui, t, act, list, fleet.fahrenheit) : overview(fleet, ui, t))
+    morphChildren(root, machine ? detail(machine, ui, workerAt, act, list, fleet.fahrenheit) : overview(fleet, ui, workerAt))
     charts.sync(root)
     motion.settle(root, { moved: same })
     syncFields()
@@ -1392,8 +1387,8 @@ export function mountFleetView(
 
   /** "Build Box, place 2 of 5". */
   function placeSpoken(id, ids) {
-    const name = fleet.machines.find((m) => m.id === id)?.name ?? 'Machine'
-    return `${name}, place ${ids.indexOf(id) + 1} of ${ids.length}`
+    const name = fleet.machines.find((m) => m.id === id)?.name ?? t('view.machine')
+    return t('view.place', { name, place: ids.indexOf(id) + 1, total: ids.length })
   }
 
   /** Keeps `ids` as the overview's order, said for screen readers as it now stands (a machine may
@@ -1661,10 +1656,10 @@ export function mountFleetView(
   // "Updated 4s ago" and friends move every second without redrawing the rest.
   const ticker = every(() => {
     if (doc.visibilityState === 'hidden') return
-    const t = workerNow()
+    const workerAt = workerNow()
     for (const node of root.querySelectorAll('[data-since]')) {
       const at = Number(node.getAttribute('data-since'))
-      const text = fillAgo(node.getAttribute('data-template') ?? '{ago}', at, t)
+      const text = fillAgo(node.getAttribute('data-template') ?? '{ago}', at, workerAt)
       if (node.textContent !== text) node.textContent = text
     }
   }, 1_000)

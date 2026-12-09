@@ -7,10 +7,11 @@
 // the basic machine's install row)  pair=open (opens the pairing hint)  version=<x.y.z> (the
 // worker's version, at the foot)  orca=<x.y.z> (the version of Orca each machine runs, on its
 // card)  ok=, busy=, strained=, critical=<colour> (the colour settings, such as ok=%230072b2 or
-// critical=purple)
+// critical=purple)  lang=en|zh-CN (the panel's language)
 import { applyColors, colorsOf, COLOR_SETTINGS } from '../../panel/colors.mjs'
 import { applyHealthContrast } from '../../panel/contrast.mjs'
 import { createFleetBinding, externalOpener } from '../../panel/fleet-binding.mjs'
+import { setLanguage } from '../../panel/i18n.mjs'
 import { mountFleetView } from '../../panel/view.mjs'
 import { createFakeOrca } from './fake-orca.mjs'
 
@@ -55,6 +56,7 @@ const HOST_THEMES = {
 }
 
 const params = new URLSearchParams(location.search)
+document.documentElement.lang = setLanguage(params.get('lang') ?? 'en')
 const host = HOST_THEMES[params.get('host') ?? '']
 const theme = host?.scheme ?? (params.get('theme') === 'dark' ? 'dark' : 'light')
 document.documentElement.classList.add(theme)

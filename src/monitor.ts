@@ -311,6 +311,8 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
   /** A language change says the status bar again at once; health reasons follow on the next
    *  reading of each machine. */
   const languageChanged = (): void => {
+    // The CLI's problem, if any, is said in the new language too.
+    cli = deps.resolveCli(settings.cliPath)
     lastStatus = null
     scheduleStatus()
   }

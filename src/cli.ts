@@ -9,6 +9,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { accessSync, constants, statSync } from 'node:fs'
 import path from 'node:path'
+import { t } from '../panel/i18n.mjs'
 
 export type CliCandidate = { path: string; source: string }
 
@@ -146,16 +147,16 @@ export function resolveCli(
     tried.push(candidate.path)
     // Windows runs only an .exe without a shell; a script would fail every call with spawn EINVAL.
     if (candidate.source === 'setting' && env.platform === 'win32' && /\.(cmd|bat)$/i.test(candidate.path)) {
-      return { path: null, source: 'setting', tried, error: `The CLI path in settings must be an .exe on Windows, not a script: ${candidate.path}` }
+      return { path: null, source: 'setting', tried, error: t('cli.notExe', { path: candidate.path }) }
     }
     if (runnable(candidate.path, env.platform)) {
       return { path: candidate.path, source: candidate.source, tried, error: null }
     }
     if (candidate.source === 'setting') {
-      return { path: null, source: 'setting', tried, error: `The CLI path in settings cannot be run: ${candidate.path}` }
+      return { path: null, source: 'setting', tried, error: t('cli.cannotRun', { path: candidate.path }) }
     }
   }
-  return { path: null, source: null, tried, error: 'Could not find the Orca CLI; set its path in Fleet Monitor settings' }
+  return { path: null, source: null, tried, error: t('cli.notFound') }
 }
 
 /** The worker's own surroundings, for `resolveCli`. */

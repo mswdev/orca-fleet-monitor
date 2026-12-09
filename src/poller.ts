@@ -36,6 +36,7 @@ import { HistoryRing } from './history.ts'
 import { beaconMemoryOf, beaconPoint, historyPointOf, mergeMachine } from './merge.ts'
 import { readProcessLog, type ProcessRecord } from './process-line.ts'
 import { largestProcess } from './processes.ts'
+import { t } from '../panel/i18n.mjs'
 import type { BeaconRecord, DiagnosticsSample, FleetMode, LocalSample, LostReading, MacMemory, MachineState, TopProcess } from './model.ts'
 import {
   findPluginKeys,
@@ -677,7 +678,7 @@ export class FleetPoller {
       const before = slot.state
       slot.failures += 1
       slot.callFailed = true
-      slot.error = envelope.ok ? 'Unexpected diagnostics answer' : envelope.message
+      slot.error = envelope.ok ? t('cli.unexpectedAnswer') : envelope.message
       if (slot.kind === 'remote') {
         // One missed read keeps the last data; a second, or never having connected, is offline.
         if (slot.failures >= 2 || slot.status !== 'online') {

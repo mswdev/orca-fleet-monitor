@@ -2,6 +2,16 @@
 
 Each release's notes. Releases before 1.4.0 have theirs on the [releases page](https://github.com/mswdev/orca-fleet-monitor/releases).
 
+## Unreleased
+
+Fleet Monitor in Simplified Chinese.
+
+- The panel, the status bar item and memory alerts are in English or Simplified Chinese (简体中文). By default Fleet Monitor follows Orca's own language, and is English where it has no translation; a new setting, **Language · 语言**, picks one instead.
+- Until a panel opens, the status bar and alerts follow the operating system's language: Orca tells only panels its own.
+- Setting names and command names stay in English, because Orca shows them as the manifest writes them.
+- Every string is in one file per language in `panel/locales/`; a new language is one more file there.
+- Asks for no new access, so an update keeps its approval.
+
 ## 1.6.0
 
 Which version of Orca each machine runs, and taller graphs on the cards.

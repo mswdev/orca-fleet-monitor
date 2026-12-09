@@ -431,3 +431,33 @@ test('the snapshot says why paired machines cannot be listed, and what the CLI i
   assert.equal(later.cli.runError, null)
   await t.mounted.deactivate()
 })
+
+test("the status bar follows Orca's language as a panel reports it, and the language setting over it", async () => {
+  const { setLanguage } = await import('../panel/i18n.mjs')
+  const t = await mount()
+  try {
+    const lastText = () => {
+      const calls = t.host.callsOf('statusBar.update') as { text: string; tooltip: string }[]
+      return calls[calls.length - 1]!
+    }
+    await t.mounted.request('fleet.heartbeat', { locale: 'zh-CN' })
+    await t.settle()
+    t.time.advance(1_000)
+    await t.settle()
+    assert.match(lastText().text, /台机器正常|Build Box 繁忙/)
+    await t.orca().settings.set('language', 'en')
+    await t.settle()
+    t.time.advance(1_000)
+    await t.settle()
+    assert.match(lastText().text, /machines ok|Build Box busy/)
+    await t.orca().settings.set('language', 'auto')
+    await t.settle()
+    t.time.advance(1_000)
+    await t.settle()
+    assert.match(lastText().text, /台机器正常|Build Box 繁忙/, 'back to following Orca')
+    assert.deepEqual(t.mounted.refusals, [])
+  } finally {
+    await t.mounted.deactivate()
+    setLanguage('en')
+  }
+})
