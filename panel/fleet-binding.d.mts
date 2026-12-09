@@ -60,6 +60,9 @@ export type FleetBindingOptions = {
   onVisibilityChange?: (handler: () => void) => () => void
   /** This frame's clock; Date.now when not given. */
   now?: () => number
+  /** Orca's UI language (the frame's `orca.locale`), passed to the worker with each snapshot and
+   *  heartbeat, which cannot read it itself; nothing is passed without one. */
+  locale?: () => string | null | undefined
 }
 
 export type FleetOrca = {

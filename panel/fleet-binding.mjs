@@ -97,6 +97,12 @@ export function createFleetBinding(orca, options = {}) {
     })
 
   const now = options.now ?? (() => Date.now())
+  /** What the worker is told with a snapshot or heartbeat request: Orca's language, which only a
+   *  panel can read (src/language.ts). Nothing at all without one. */
+  const requestInput = () => {
+    const locale = typeof options.locale === 'function' ? options.locale() : null
+    return typeof locale === 'string' && locale ? { locale } : undefined
+  }
   const listeners = new Set()
   /** { seq, generatedAt, mode, intervalMs, historyWindowMs, cli, order: string[], machines: Map } */
   let model = null
@@ -235,7 +241,7 @@ export function createFleetBinding(orca, options = {}) {
     if (fetching) return fetching
     buffered = []
     fetching = plugin
-      .request('fleet.snapshot', undefined, { timeoutMs: REQUEST_TIMEOUT_MS })
+      .request('fleet.snapshot', requestInput(), { timeoutMs: REQUEST_TIMEOUT_MS })
       .then((snapshot) => {
         noteClock(snapshot?.generatedAt)
         model = fromSnapshot(snapshot, model)
@@ -264,7 +270,7 @@ export function createFleetBinding(orca, options = {}) {
       return
     }
     plugin
-      .request('fleet.heartbeat', undefined, { timeoutMs: REQUEST_TIMEOUT_MS })
+      .request('fleet.heartbeat', requestInput(), { timeoutMs: REQUEST_TIMEOUT_MS })
       .then((answer) => {
         // Posts can be dropped; a worker well ahead of us means a re-fetch.
         if (model && answer && typeof answer.seq === 'number' && answer.seq > model.seq + 2) refresh()

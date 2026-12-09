@@ -16,6 +16,7 @@ import { MacSystemReader } from './mac-system.ts'
 import { ProcessSampler } from './processes.ts'
 import { startFleetMonitor, type FleetMonitor, type MonitorDeps, type ProcessSource } from './monitor.ts'
 import { LocalSampler, realOs, type SystemReader } from './sampler.ts'
+import { osLocales } from './language.ts'
 import { createStar } from './star.ts'
 import { PowerShellHost } from './win-host.ts'
 import { WindowsOwners } from './win-owners.ts'
@@ -113,7 +114,8 @@ export function realDeps(): MonitorDeps {
     processes,
     dispose: () => host?.stop(),
     star: createStar({ pluginFile: ownFile }),
-    wall: Date.now
+    wall: Date.now,
+    osLocales
   }
 }
 

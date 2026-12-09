@@ -35,6 +35,8 @@ export type FleetViewHandle = {
   show(id: string | null): void
   /** Shows a tab of the machine on screen (when it has tabs), without moving focus. */
   showTab(tab: 'overview' | 'activity'): void
+  /** Draws everything again (after the language changes). */
+  redraw(): void
   dispose(): void
 }
 

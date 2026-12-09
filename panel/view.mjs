@@ -1677,6 +1677,8 @@ export function mountFleetView(
   return {
     /** For tests and the preview: the model last drawn. */
     model: () => fleet,
+    /** Draws everything again: after the language changes (i18n.mjs setLanguage). */
+    redraw: () => draw(),
     /** Shows one machine's detail, or the overview with no id, without moving focus. */
     show: (id) => (id ? open(id, false) : back(false)),
     /** For the preview: shows a tab of the machine on screen, without moving focus. */

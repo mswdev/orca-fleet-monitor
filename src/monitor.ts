@@ -15,6 +15,7 @@ import { openOwnPanel, pluginKeyFromPath, SHOW_COMMAND_ID } from './open-panel.t
 import { isPluginKey } from './bounds.ts'
 import { FleetPoller, LOCAL_ID } from './poller.ts'
 import { readSettings, type FleetSettings } from './settings.ts'
+import { WorkerLanguage } from './language.ts'
 import { STATUS_BAR_ID, statusBarView, type StatusBarView } from './status-bar.ts'
 // src/protocol.ts types `fleet.*` requests and posts; tsconfig includes it, nothing imports it.
 
@@ -69,6 +70,9 @@ export type MonitorDeps = {
   star?: StarSource | null
   /** Wall clock, epoch ms (process tables carry wall times); Date.now when not given. */
   wall?: () => number
+  /** The operating system's locales, most preferred first, for when no panel has said Orca's
+   *  (src/language.ts osLocales). */
+  osLocales?: () => readonly string[]
 }
 
 /** A yes-or-no question that must not throw into a snapshot. */
@@ -119,6 +123,10 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
   }
 
   let settings = readSettings(await orca.settings.get().catch(() => ({})))
+  // The status bar, alerts and health reasons are said in the panel's language: the setting, else
+  // Orca's own language as a panel last reported it, else the operating system's.
+  const language = new WorkerLanguage(deps.osLocales ?? (() => []))
+  language.apply(settings.language)
   let cli = deps.resolveCli(settings.cliPath)
   if (cli.error) logOnce('cli', cli.error)
   const platform = deps.platform ?? process.platform
@@ -300,13 +308,26 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
   })
   const activeBridge = bridge
 
+  /** A language change says the status bar again at once; health reasons follow on the next
+   *  reading of each machine. */
+  const languageChanged = (): void => {
+    lastStatus = null
+    scheduleStatus()
+  }
+  /** Orca's language, as a panel reports it with its requests. */
+  const noteLocale = (input: unknown): void => {
+    const locale = input && typeof input === 'object' ? (input as { locale?: unknown }).locale : undefined
+    if (language.noteOrca(locale, settings.language)) languageChanged()
+  }
   const disposables: { dispose(): void }[] = []
   disposables.push(
-    orca.panels.handle('fleet.snapshot', () => {
+    orca.panels.handle('fleet.snapshot', (input) => {
+      noteLocale(input)
       activePoller.heartbeat()
       return activeBridge.snapshot()
     }),
-    orca.panels.handle('fleet.heartbeat', () => {
+    orca.panels.handle('fleet.heartbeat', (input) => {
+      noteLocale(input)
       activePoller.heartbeat()
       return { ok: true as const, mode: activePoller.mode(), seq: activeBridge.currentSeq }
     }),
@@ -349,6 +370,7 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
       if (cli.error) logOnce('cli', cli.error)
     }
     settings = next
+    if (language.apply(next.language)) languageChanged()
     activePoller.updateSettings(next)
     syncPublishing()
   }

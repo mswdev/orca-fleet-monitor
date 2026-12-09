@@ -1,0 +1,88 @@
+// English: the source language. Every key used anywhere is here, and any other language that leaves
+// one out shows this text for it. {name} is filled in; an object picks a plural form on {count}.
+export default {
+  id: 'en',
+  name: 'English',
+  strings: {
+    // --- shared ---------------------------------------------------------------------------------
+    'punct.semicolon': '; ',
+    'punct.comma': ', ',
+    'punct.sentence': ' ',
+    'level.ok': 'ok',
+    'level.busy': 'busy',
+    'level.strained': 'strained',
+    'level.critical': 'critical',
+    'level.unknown': 'unknown',
+    'pressure.normal': 'normal',
+    'pressure.warning': 'warning',
+    'pressure.critical': 'critical',
+    'state.connecting': 'connecting',
+    'state.online': 'online',
+    'state.offline': 'offline',
+    'lost.stale': 'readings stopped',
+    'lost.gone': 'stopped answering',
+    'unit.seconds': '{n} s',
+    'unit.minutes': '{n} min',
+    'unit.hours': '{n} h',
+
+    // --- health reasons (src/health.ts, src/merge.ts) -------------------------------------------
+    'reason.cpu': 'CPU {pct}% ≥ {at}%',
+    'reason.memory': 'memory {pct}% ≥ {at}%',
+    'reason.pressure': 'memory pressure {pct}% ≥ {at}%',
+    'reason.macPressure': 'macOS memory pressure {level}',
+    'reason.macPressureLeft': 'macOS memory pressure {level}, {left}% available',
+    'reason.ram': 'RAM {pct}% used ({used} of {total} GB) ≥ {at}%',
+    'reason.swap': 'swapping out {rate} MB/s for 30 s with {swap} GB of swap in use (≥ {quarter} GB, a quarter of RAM)',
+    'reason.lost': '{what}; last reading: {summary}',
+
+    // --- a memory reading in words (src/health.ts memorySummary) --------------------------------
+    'summary.unknown': 'memory unknown',
+    'summary.pressureLevel': 'memory pressure {level}',
+    'summary.pressure': 'memory pressure {pct}%',
+    'summary.memory': 'memory {pct}%',
+    'summary.pressureOf': 'memory pressure {pct}% of {total} GB',
+    'summary.memoryOf': 'memory {pct}% of {total} GB',
+    'summary.used': '{used} of {total} GB used',
+    'summary.swap': 'swap {gb} GB',
+
+    // --- status bar (src/status-bar.ts) ---------------------------------------------------------
+    'status.cpu': 'CPU {pct}',
+    'status.cpuEstimate': 'CPU ~{pct} (estimate)',
+    'status.memUnavailable': 'memory unavailable',
+    'status.mem': 'mem {pct}',
+    'status.ramUsed': 'RAM {pct} used ({used}/{total} GB)',
+    'status.swap': ' · swap {gb} GB',
+    'status.pressureLevel': ' · memory pressure {level}',
+    'status.pressure': 'memory pressure {pct}',
+    'status.levelWhy': '{level} ({why})',
+    'status.named': '{name} {what}',
+    'status.namedMemory': '{name} memory {what}',
+    'status.allOk': { one: '{count} machine ok', other: '{count} machines ok' },
+    'status.moreOffline': ' · {count} more offline',
+    'status.offline': ' · {count} offline',
+    'status.lineNow': ' · now {cpu} · {mem}',
+    'status.lineLost': '{name}: {what} · last reading: {summary}{now}',
+    'status.lineState': '{name}: {state}',
+    'status.line': '{name}: {level} · {cpu} · {mem}',
+    'status.paused': 'Paired machines are read only while Fleet Monitor is open (background monitoring is off).',
+
+    // --- memory alerts (src/alerts.ts) ----------------------------------------------------------
+    'alert.someMachine': 'A paired machine',
+    'alert.title': '{name}: {headline}',
+    'alert.staleTitle': '{name}: readings stopped',
+    'alert.goneTitle': '{name} stopped answering',
+    'alert.staleWhy': ' Orca still reaches it, but its Fleet Monitor readings stopped arriving.',
+    'alert.lostBody': 'Last reading: {summary}.{why}',
+    'alert.lostBodyAgo': 'Last reading, {ago} ago: {summary}.{why}',
+    'alert.testTitle': 'Test alert: nothing is wrong',
+    'alert.testBody': 'You ran “Fleet Monitor: Send a test alert”. If you can read this, Fleet Monitor’s memory alerts reach you on this computer.{off}',
+    'alert.testOff': ' Memory alerts are turned off in Fleet Monitor’s settings, so real ones are not shown.',
+    'alert.memoryLevel': 'memory {level}',
+    'alert.pressureNumbers': 'Memory pressure {pct}%, {total} GB of RAM',
+    'alert.memoryNumbers': 'Memory {pct}% of {total} GB',
+    'alert.still': 'Still critical. ',
+    'alert.late': ' (read {ago} ago)',
+    'alert.sentence': '{text}.',
+    'alert.why': 'Memory {level}: {why}.'
+  }
+}
