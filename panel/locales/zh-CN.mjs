@@ -89,6 +89,11 @@ export default {
     'cli.cannotRun': '无法运行设置中的 CLI 路径：{path}',
     'cli.notFound': '找不到 Orca CLI；请在 Fleet Monitor 的设置中填写它的路径',
     'cli.notSent': '它的读数无法发送到此面板',
+    'cli.timedOut': '{command} 超时',
+    'cli.tooLarge': 'Orca CLI 的输出超出了上限',
+    'cli.reportedError': 'Orca CLI 报告了一个错误',
+    'cli.noJson': 'Orca CLI 没有输出 JSON',
+    'cli.missing': '找不到 Orca CLI',
     'cli.unexpectedAnswer': '诊断返回了异常的响应',
 
     // --- panel (panel/main.mjs) -----------------------------------------------------------------

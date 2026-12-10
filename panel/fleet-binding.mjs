@@ -315,7 +315,7 @@ export function createFleetBinding(orca, options = {}) {
     if (disposed) return Promise.resolve({ state: 'error', error: 'disposed', machineId: id })
     return plugin
       .request('fleet.processes', { id }, { timeoutMs: REQUEST_TIMEOUT_MS })
-      .then((answer) => (answer && typeof answer === 'object' ? answer : { state: 'error', error: 'bad answer', machineId: id }))
+      .then((answer) => (answer && typeof answer === 'object' ? answer : { state: 'error', error: t('bind.badAnswer'), machineId: id }))
       .catch((err) => ({ state: 'error', error: (err && (err.code || err.message)) || t('bind.requestFailed'), machineId: id }))
   }
 

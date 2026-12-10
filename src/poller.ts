@@ -530,9 +530,9 @@ export class FleetPoller {
     if (result.spawnError) {
       envelope = { ok: false, code: 'spawn_failed', message: clipText(result.spawnError, TEXT_LIMITS.message) }
     } else if (result.timedOut) {
-      envelope = { ok: false, code: 'timeout', message: `orca ${args[0]} ${args[1] ?? ''} timed out` }
+      envelope = { ok: false, code: 'timeout', message: t('cli.timedOut', { command: `orca ${args[0]} ${args[1] ?? ''}` }) }
     } else if (result.truncated) {
-      envelope = { ok: false, code: 'too_large', message: 'The Orca CLI printed more than the output cap' }
+      envelope = { ok: false, code: 'too_large', message: t('cli.tooLarge') }
     } else {
       envelope = parseEnvelope(result.stdout, result.stderr)
     }
@@ -1004,7 +1004,8 @@ export class FleetPoller {
   private noteLost(slot: Slot, how: LostReading['how'], before: MachineState, now: number): void {
     if (slot.kind !== 'remote') return
     if (slot.lost) {
-      if (how === 'unanswered' && slot.lost.how === 'stale') slot.lost = { ...slot.lost, how }
+      // In place: LOST_MEMORY is keyed by this object, so a copy would stop following the language.
+      if (how === 'unanswered' && slot.lost.how === 'stale') slot.lost.how = how
       return
     }
     if (!before.online || !before.memory) return

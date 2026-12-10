@@ -342,7 +342,7 @@ export function createProcessRunner(
         })
       }
       if (!target) {
-        done({ spawnError: 'Orca CLI not found' })
+        done({ spawnError: t('cli.missing') })
         return
       }
       let child: ChildProcess

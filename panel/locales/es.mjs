@@ -89,6 +89,11 @@ export default {
     'cli.cannotRun': 'La ruta de la CLI en los ajustes no se puede ejecutar: {path}',
     'cli.notFound': 'No se encontró la CLI de Orca; indica su ruta en los ajustes de Fleet Monitor',
     'cli.notSent': 'Sus lecturas no se pudieron enviar a este panel',
+    'cli.timedOut': '{command} superó el tiempo de espera',
+    'cli.tooLarge': 'La CLI de Orca superó el límite de salida',
+    'cli.reportedError': 'La CLI de Orca informó de un error',
+    'cli.noJson': 'La CLI de Orca no devolvió JSON',
+    'cli.missing': 'No se encontró la CLI de Orca',
     'cli.unexpectedAnswer': 'Respuesta de diagnóstico inesperada',
 
     // --- panel (panel/main.mjs) -----------------------------------------------------------------

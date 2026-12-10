@@ -89,6 +89,11 @@ export default {
     'cli.cannotRun': '設定の CLI パスを実行できません: {path}',
     'cli.notFound': 'Orca CLI が見つかりません。Fleet Monitor の設定でパスを指定してください',
     'cli.notSent': '測定値をこのパネルに送信できませんでした',
+    'cli.timedOut': '{command} がタイムアウトしました',
+    'cli.tooLarge': 'Orca CLI の出力が上限を超えました',
+    'cli.reportedError': 'Orca CLI がエラーを報告しました',
+    'cli.noJson': 'Orca CLI が JSON を出力しませんでした',
+    'cli.missing': 'Orca CLI が見つかりません',
     'cli.unexpectedAnswer': '診断の応答が想定外の形式です',
 
     // --- panel (panel/main.mjs) -----------------------------------------------------------------

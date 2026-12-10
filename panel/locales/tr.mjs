@@ -89,6 +89,11 @@ export default {
     'cli.cannotRun': 'Ayarlardaki CLI yolu çalıştırılamıyor: {path}',
     'cli.notFound': 'Orca CLI bulunamadı; yolunu Fleet Monitor ayarlarında belirtin',
     'cli.notSent': 'Ölçümleri bu panele gönderilemedi',
+    'cli.timedOut': '{command} zaman aşımına uğradı',
+    'cli.tooLarge': 'Orca CLI çıktısı sınırı aştı',
+    'cli.reportedError': 'Orca CLI bir hata bildirdi',
+    'cli.noJson': 'Orca CLI JSON döndürmedi',
+    'cli.missing': 'Orca CLI bulunamadı',
     'cli.unexpectedAnswer': 'Beklenmeyen tanılama yanıtı',
 
     // --- panel (panel/main.mjs) -----------------------------------------------------------------

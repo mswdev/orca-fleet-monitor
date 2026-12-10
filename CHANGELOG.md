@@ -2,16 +2,18 @@
 
 Each release's notes. Releases before 1.4.0 have theirs on the [releases page](https://github.com/mswdev/orca-fleet-monitor/releases).
 
-## Unreleased
+## 1.6.1
 
 Fleet Monitor in every language Orca comes in.
 
-- The panel, the status bar item and memory alerts are in English, Simplified Chinese (简体中文), Traditional Chinese (繁體中文), Korean (한국어), Japanese (日本語), Spanish (Español), French (Français), Portuguese (Português), Russian (Русский), Turkish (Türkçe) and German (Deutsch): every language Orca itself comes in. By default Fleet Monitor follows Orca's own language; a new setting, **Language**, picks one instead.
+- The panel, the status bar item and memory alerts are in English, Simplified Chinese (简体中文), Traditional Chinese (繁體中文), Korean (한국어), Japanese (日本語), Spanish (Español), French (Français), Portuguese (Português), Russian (Русский), Turkish (Türkçe) and German (Deutsch): every language Orca itself comes in. By default Fleet Monitor follows Orca's own language; a new setting, **Language**, picks one instead. ([#15](https://github.com/mswdev/orca-fleet-monitor/issues/15))
 - The translations were written with an AI translator agent, using Orca's own translation of each language for its terms; native speakers' corrections are welcome.
 - Until a panel opens, the status bar and alerts follow the operating system's language: Orca tells only panels its own.
 - Setting names and command names stay in English, because Orca shows them as the manifest writes them.
 - Every string is in one file per language in `panel/locales/`; a new language is one more file there.
-- Asks for no new access, so an update keeps its approval.
+- The new setting counts as new access, so Orca asks you to approve the update.
+
+935 tests.
 
 ## 1.6.0
 

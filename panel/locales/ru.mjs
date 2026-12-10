@@ -94,6 +94,11 @@ export default {
     'cli.cannotRun': 'Не удаётся запустить CLI по пути из настроек: {path}',
     'cli.notFound': 'Не удалось найти Orca CLI; укажите путь к нему в настройках Fleet Monitor',
     'cli.notSent': 'Показания не удалось передать на эту панель',
+    'cli.timedOut': 'Время ожидания {command} истекло',
+    'cli.tooLarge': 'Вывод Orca CLI превысил лимит',
+    'cli.reportedError': 'Orca CLI сообщил об ошибке',
+    'cli.noJson': 'Orca CLI не вернул JSON',
+    'cli.missing': 'Orca CLI не найден',
     'cli.unexpectedAnswer': 'Неожиданный ответ диагностики',
 
     // --- panel (panel/main.mjs) -----------------------------------------------------------------

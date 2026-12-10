@@ -12,6 +12,7 @@ import {
   TEXT_LIMITS
 } from './bounds.ts'
 import type { DiagnosticsSample, WorkspaceUsage } from './model.ts'
+import { t } from '../panel/i18n.mjs'
 
 export type Envelope =
   | { ok: true; result: unknown; meta: Record<string, unknown> | null }
@@ -33,12 +34,12 @@ export function parseEnvelope(stdout: string, stderr = ''): Envelope {
       return {
         ok: false,
         code: clipText(error.code, TEXT_LIMITS.label, 'cli_error') || 'cli_error',
-        message: clipText(error.message, TEXT_LIMITS.message, 'The Orca CLI reported an error')
+        message: clipText(error.message, TEXT_LIMITS.message, t('cli.reportedError'))
       }
     }
   }
   const hint = clipText((stderr || stdout).trim().split('\n')[0] ?? '', 200)
-  return { ok: false, code: 'bad_output', message: hint || 'The Orca CLI printed no JSON' }
+  return { ok: false, code: 'bad_output', message: hint || t('cli.noJson') }
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | null {

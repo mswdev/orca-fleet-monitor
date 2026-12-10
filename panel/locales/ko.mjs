@@ -89,6 +89,11 @@ export default {
     'cli.cannotRun': '설정의 CLI 경로를 실행할 수 없습니다: {path}',
     'cli.notFound': 'Orca CLI를 찾을 수 없습니다. Fleet Monitor 설정에서 경로를 지정하세요',
     'cli.notSent': '측정값을 이 패널로 보낼 수 없습니다',
+    'cli.timedOut': '{command} 시간 초과',
+    'cli.tooLarge': 'Orca CLI 출력이 한도를 넘었습니다',
+    'cli.reportedError': 'Orca CLI가 오류를 보고했습니다',
+    'cli.noJson': 'Orca CLI가 JSON을 출력하지 않았습니다',
+    'cli.missing': 'Orca CLI를 찾을 수 없습니다',
     'cli.unexpectedAnswer': '예상하지 못한 진단 응답',
 
     // --- panel (panel/main.mjs) -----------------------------------------------------------------
