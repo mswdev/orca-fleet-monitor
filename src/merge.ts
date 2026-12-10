@@ -16,6 +16,7 @@ import type {
 } from './model.ts'
 import { topWorkspaces } from './parse.ts'
 import { clampPercent } from './sampler.ts'
+import { t } from '../panel/i18n.mjs'
 
 export type MergeInput = {
   id: string
@@ -263,7 +264,7 @@ function windowsHost(input: MergeInput, diag: DiagnosticsSample): boolean {
 /** "Stopped answering; last reading: …", in words the status bar, the panel and the notification
  *  share. */
 export function lostReason(lost: LostReading): string {
-  return `${lost.how === 'stale' ? 'readings stopped' : 'stopped answering'}; last reading: ${lost.summary}`
+  return t('reason.lost', { what: t(lost.how === 'stale' ? 'lost.stale' : 'lost.gone'), summary: lost.summary })
 }
 
 /** The level a machine that stopped answering while its memory was elevated is ranked at: its last

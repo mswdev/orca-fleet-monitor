@@ -8,9 +8,9 @@ declare module 'orca' {
   // oxlint-disable-next-line typescript/consistent-type-definitions -- declaration merging needs an interface
   interface PluginRequests {
     /** The whole fleet with its history. Counts as a heartbeat. */
-    'fleet.snapshot': { output: FleetSnapshot }
+    'fleet.snapshot': { input: { locale?: string } | undefined; output: FleetSnapshot }
     /** "A panel is open": keeps fast polling on for about 15 s more. */
-    'fleet.heartbeat': { output: { ok: true; mode: 'fast' | 'slow'; seq: number } }
+    'fleet.heartbeat': { input: { locale?: string } | undefined; output: { ok: true; mode: 'fast' | 'slow'; seq: number } }
     /** "Retry connection" on an offline machine: read it now rather than after its back-off. */
     'fleet.retry': { input: { id: string }; output: { ok: boolean } }
     /** "Star on GitHub", pressed: stars this plugin's repository with the person's own `gh`.

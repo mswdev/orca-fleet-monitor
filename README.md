@@ -252,6 +252,7 @@ On a Linux desktop, type `orca-ide` where these commands say `orca`.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| Language | Follow Orca | The language of the panel, the status bar item and memory alerts: any language Orca itself comes in. Follow Orca uses Orca's own language. [Languages](#languages) has the details. |
 | Fast interval | 5 s | How often machines are read while a Fleet Monitor panel is open. 2 to 60 seconds. |
 | Slow interval | 60 s | How often they are read for the status bar while no panel is open. 15 seconds to 1 hour. |
 | CPU busy, strained, critical at | 70,&nbsp;85,&nbsp;95&nbsp;% | The thresholds for the CPU level. |
@@ -264,6 +265,14 @@ On a Linux desktop, type `orca-ide` where these commands say `orca`.
 | Orca CLI path | Empty | Leave it empty to find the CLI that ships with this Orca. On Windows that is `orca.exe`; a path to `orca.cmd` uses the `orca.exe` beside it. |
 | Publish this machine's readings | On | Writes a short reading to this plugin's log every 5 seconds, so a paired desktop can show this machine at the full level. It also writes the names and owners of its top processes about every 30 seconds. |
 | Monitor in the background | On | Reads machines on the slow interval while no panel is open, to keep the status bar current and to send memory alerts for paired machines. Off, paired machines alert only while a panel is open. |
+
+## Languages
+
+Fleet Monitor speaks every language Orca itself comes in: English, Simplified Chinese (简体中文), Traditional Chinese (繁體中文), Korean (한국어), Japanese (日本語), Spanish (Español), French (Français), Portuguese (Português), Russian (Русский), Turkish (Türkçe) and German (Deutsch). By default it follows Orca's own language; the **Language** setting picks one instead. A language Fleet Monitor has no translation for (one a language-pack plugin adds to Orca, say) is shown in English. Before a panel has opened since the plugin started, the status bar and alerts follow the operating system's language, because Orca tells only panels its language.
+
+Orca shows a plugin's setting names, descriptions and command names as the plugin's manifest writes them, in one language, so those stay in English. The language setting lists each language in its own name.
+
+To add a language, copy `panel/locales/en.mjs` to a file named for the language (`ja.mjs`, `pt-BR.mjs`), translate its strings, add it to `panel/locales/index.mjs`, and add its id and name to the `language` setting in `orca-plugin.json`. Any string left out shows in English. `npm test` checks that each file's keys and placeholders match English. The translations other than English were written with an AI translator agent (`.claude/agents/fleet-translator.md`), using Orca's own translation of each language for its terms, and have not all been checked by native speakers yet: corrections are welcome. To add a language with it, ask Claude Code to run the `fleet-translator` agent for that language; `node tools/check-locale.mjs panel/locales/<id>.mjs` checks a file by hand.
 
 ## In the background
 
@@ -400,7 +409,7 @@ node tools/preview/shoot-capture.mjs --file .orca/captures/here.json --out /tmp/
 ### Layout
 
 - `src/` is the worker: sampler, beacon, poller, merge, health, history, bridge, bounds, settings and status bar. It schedules on its own steady clock (`steadyClock` in `src/worker.ts`), which a wall clock set back does not move. Network, disk, GPU, battery and processes have one set of readers per platform: `mac-system.ts` and `processes.ts`, `linux-system.ts` and `linux-processes.ts`, and `win-system.ts` and `win-processes.ts` with the PowerShell process they share in `win-host.ts`.
-- `panel/` is plain HTML, CSS and JavaScript modules. `fleet-binding.mjs` keeps the fleet current and turns it into the panel's model, `view.mjs` draws that model, `activity.mjs` draws the Activity tab and the memory line from its own view-model, and `style.css` holds the design.
+- `panel/` is plain HTML, CSS and JavaScript modules. `i18n.mjs` says everything, the worker's words included, from one file per language in `panel/locales/`. `fleet-binding.mjs` keeps the fleet current and turns it into the panel's model, `view.mjs` draws that model, `activity.mjs` draws the Activity tab and the memory line from its own view-model, and `style.css` holds the design.
 - `test/` has unit tests for both, run by `orca plugin test`. The panel's drawing is tested in a small fake DOM (`test/fake-dom.ts`) that refuses to parse any string as markup.
 - `media/` has the icon, cover and screenshots the manifest lists, and `media/readme/` the images on this page.
 

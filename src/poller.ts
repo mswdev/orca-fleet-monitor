@@ -36,6 +36,7 @@ import { HistoryRing } from './history.ts'
 import { beaconMemoryOf, beaconPoint, historyPointOf, mergeMachine } from './merge.ts'
 import { readProcessLog, type ProcessRecord } from './process-line.ts'
 import { largestProcess } from './processes.ts'
+import { t } from '../panel/i18n.mjs'
 import type { BeaconRecord, DiagnosticsSample, FleetMode, LocalSample, LostReading, MacMemory, MachineState, TopProcess } from './model.ts'
 import {
   findPluginKeys,
@@ -157,6 +158,10 @@ export type RemoteProcessLine = {
 
 type Feed = 'diag' | 'keys' | 'beacon' | 'status'
 type Lane = 'main' | 'probe'
+
+/** The memory reading each lost reading was summed up from, so its summary can be said again
+ *  in another language. */
+const LOST_MEMORY = new WeakMap<LostReading, NonNullable<MachineState['memory']>>()
 
 type Slot = {
   id: string
@@ -525,9 +530,9 @@ export class FleetPoller {
     if (result.spawnError) {
       envelope = { ok: false, code: 'spawn_failed', message: clipText(result.spawnError, TEXT_LIMITS.message) }
     } else if (result.timedOut) {
-      envelope = { ok: false, code: 'timeout', message: `orca ${args[0]} ${args[1] ?? ''} timed out` }
+      envelope = { ok: false, code: 'timeout', message: t('cli.timedOut', { command: `orca ${args[0]} ${args[1] ?? ''}` }) }
     } else if (result.truncated) {
-      envelope = { ok: false, code: 'too_large', message: 'The Orca CLI printed more than the output cap' }
+      envelope = { ok: false, code: 'too_large', message: t('cli.tooLarge') }
     } else {
       envelope = parseEnvelope(result.stdout, result.stderr)
     }
@@ -677,7 +682,7 @@ export class FleetPoller {
       const before = slot.state
       slot.failures += 1
       slot.callFailed = true
-      slot.error = envelope.ok ? 'Unexpected diagnostics answer' : envelope.message
+      slot.error = envelope.ok ? t('cli.unexpectedAnswer') : envelope.message
       if (slot.kind === 'remote') {
         // One missed read keeps the last data; a second, or never having connected, is offline.
         if (slot.failures >= 2 || slot.status !== 'online') {
@@ -999,7 +1004,8 @@ export class FleetPoller {
   private noteLost(slot: Slot, how: LostReading['how'], before: MachineState, now: number): void {
     if (slot.kind !== 'remote') return
     if (slot.lost) {
-      if (how === 'unanswered' && slot.lost.how === 'stale') slot.lost = { ...slot.lost, how }
+      // In place: LOST_MEMORY is keyed by this object, so a copy would stop following the language.
+      if (how === 'unanswered' && slot.lost.how === 'stale') slot.lost.how = how
       return
     }
     if (!before.online || !before.memory) return
@@ -1018,6 +1024,7 @@ export class FleetPoller {
     if (!memoryElevated(memory, this.settings.health, this.settings.memoryRules)) return
     const lastReadingAt = fromBeacon && slot.offsetMs !== null ? Math.min(now, slot.latest!.t - slot.offsetMs) : (slot.diagAt ?? before.lastSeenAt)
     slot.lost = { how, since: now, lastReadingAt, level: level ?? 'ok', summary: memorySummary(memory) }
+    LOST_MEMORY.set(slot.lost, memory)
     slot.lostDiagSince = null
     this.deps.onMemoryLost?.({ id: slot.id, name: slot.name, ...slot.lost })
   }
@@ -1175,6 +1182,9 @@ export class FleetPoller {
 
   private remerge(slot: Slot, addPoint: boolean): void {
     const now = this.deps.now()
+    // Its last reading in words, in the language now in use (the person may have changed it).
+    const lostMemory = slot.lost ? LOST_MEMORY.get(slot.lost) : undefined
+    if (slot.lost && lostMemory) slot.lost.summary = memorySummary(lostMemory)
     const local = slot.kind === 'local' ? this.deps.localSample() : null
     let pointAt: number | null = null
     if (slot.kind === 'local') {

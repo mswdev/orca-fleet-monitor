@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "fleet-monitor",
   "name": "Fleet Monitor",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "System monitor for Orca: live CPU usage, per-core load and memory usage (RAM, swap, memory pressure) for this computer and all your paired remote servers. Like an activity monitor or task manager for all your machines: performance monitoring, stats and system resources in one sidebar panel.",
   "author": { "name": "mswdev" },
   "repository": "https://github.com/mswdev/orca-fleet-monitor",
@@ -72,6 +72,15 @@
       }
     ],
     "settings": [
+      {
+        "key": "language",
+        "title": "Language",
+        "description": "The language of the Fleet Monitor panel, its status bar item and its alerts. Follow Orca uses Orca's own language, or English where Fleet Monitor has no translation for it.",
+        "type": "string",
+        "enum": ["auto", "en", "zh-CN", "zh-Hant", "ko", "ja", "es", "fr", "pt", "ru", "tr", "de"],
+        "enumLabels": ["Follow Orca", "English", "简体中文", "繁體中文", "한국어", "日本語", "Español", "Français", "Português", "Русский", "Türkçe", "Deutsch"],
+        "default": "auto"
+      },
       {
         "key": "fastIntervalSeconds",
         "title": "Fast interval (seconds)",
