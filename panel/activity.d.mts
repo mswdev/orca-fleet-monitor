@@ -19,7 +19,7 @@ export type DiskVolume = { name: string; usedBytes: number; totalBytes: number; 
 export type DiskTile = { usedBytes: number | null; totalBytes: number | null; readBps: number | null; writeBps: number | null; volumes: DiskVolume[] }
 export type GpuTile = { pct: number; peak: number | null; avg: number | null; trend: Trend | null; now: number }
 export type BatteryTile = { pct: number; state: 'charging' | 'discharging' | 'charged' | 'not-charging'; minutes: number | null; watts: number | null }
-export type Tiles = { network: NetworkTile | null; disk: DiskTile | null; gpu: GpuTile | null; battery: BatteryTile | null }
+export type Tiles = { devices?: MachineModel['devices']; network: NetworkTile | null; disk: DiskTile | null; gpu: GpuTile | null; battery: BatteryTile | null }
 
 export type ProcRow = {
   key: string
@@ -70,4 +70,4 @@ export function matchRows(rows: readonly ProcRow[], query: string): ProcRow[]
 export function matchesSpoken(count: number, query: string): string
 
 /** One card of tiles; null when the machine reports none. */
-export function tilesSection(tiles: Tiles): HTMLElement | null
+export function tilesSection(tiles: Tiles, fahrenheit?: boolean): HTMLElement | null

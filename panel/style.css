@@ -1850,6 +1850,19 @@ body {
   white-space: nowrap;
   color: var(--fm-muted-fg);
 }
+.fm-gpu-model {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.fm-vram {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.fm-vram .fm-ws-bar {
+  grid-column: auto;
+}
 .fm-vol .fm-ws-bar > span {
   background: var(--fm-tone);
 }

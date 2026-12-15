@@ -995,6 +995,7 @@ function systemOf(m, history, now) {
           volumes: volumesOf(disk.volumes)
         }
       : null,
+    ...(Array.isArray(s?.devices) ? { devices: gpuDevicesOf(s.devices) } : {}),
     gpu: gpu ? { pct: Math.min(100, Math.max(0, gpu.percent)), ageSec: ageSecOf(gpu.ageMs), ...seriesOf(history, 'gpu', now) } : null,
     battery: bat
       ? {
@@ -1016,6 +1017,21 @@ const TEMP_MIN_C = 1
 const TEMP_MAX_C = 125
 /** A temperature in °C the panel shows: a whole number from TEMP_MIN_C to TEMP_MAX_C, else null. */
 const tempOf = (value) => (finite(value) && value >= TEMP_MIN_C && value <= TEMP_MAX_C ? Math.round(value) : null)
+
+/** GPU rows from the worker, with the same limits as the beacon. */
+function gpuDevicesOf(rows) {
+  const out = []
+  for (const d of rows.slice(0, 16)) {
+    if (!Number.isInteger(d?.index) || d.index < 0 || d.index > 65535 || out.some((r) => r.index === d.index)) continue
+    const name = typeof d.name === 'string' ? cleanName(d.name).slice(0, 64) : ''
+    if (!name) continue
+    const percent = finite(d.percent) && d.percent >= 0 && d.percent <= 100 ? d.percent : null
+    const totalMiB = finite(d.totalMiB) && d.totalMiB > 0 && d.totalMiB <= 2 ** 22 ? d.totalMiB : null
+    const usedMiB = totalMiB && finite(d.usedMiB) && d.usedMiB >= 0 && d.usedMiB <= totalMiB ? d.usedMiB : null
+    out.push({ index: d.index, name, percent, tempC: tempOf(d.tempC), usedMiB, totalMiB })
+  }
+  return out
+}
 
 /** The most volumes shown for a machine, and the longest name kept for one (src/mac-system.ts). */
 export const MAX_VOLUMES = 8

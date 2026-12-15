@@ -986,8 +986,8 @@ function lastKnownFacts(m) {
 }
 
 /** The Activity tab: the tiles, then the Processes card. */
-function activitySections(m, act, ui, now, list) {
-  const sections = [tilesSection(act.tiles)]
+function activitySections(m, act, ui, now, list, fahrenheit) {
+  const sections = [tilesSection(act.tiles, fahrenheit)]
   if (act.processes) {
     sections.push(
       processesSection(act.processes, {
@@ -1009,7 +1009,7 @@ function detail(m, ui, now, act, list, fahrenheit) {
   const warning = m.online ? versionWarning(m, ui) : null
   if (tab === 'activity') {
     if (warning) sections.push(warning)
-    sections.push(...activitySections(m, act, ui, now, list))
+    sections.push(...activitySections(m, act, ui, now, list, fahrenheit))
     // Why part of this tab is missing (a Windows machine whose PowerShell cannot run the reader).
     if (act?.notice) sections.push(h('p', { class: 'fm-notice', 'data-key': 'activity-notice' }, act.notice))
   } else if (m.status === 'connecting') {

@@ -1,7 +1,7 @@
 // Types for fleet-binding.mjs: what a Fleet Monitor view is given. A machine is the worker's
 // MachineState (src/model.ts) plus its history in columns; toFleet() turns a view into the
 // panel's model, shaped like the design's sample FLEET object.
-import type { CliInfo, FleetMode, FleetThresholds, HealthLevel, HealthThresholds, HistoryColumns, MachineView, ProcessList } from '../src/model.ts'
+import type { CliInfo, FleetMode, FleetThresholds, GpuDevice, HealthLevel, HealthThresholds, HistoryColumns, MachineView, ProcessList } from '../src/model.ts'
 
 export const HEARTBEAT_MS: number
 export const HISTORY_SLOTS: number
@@ -222,6 +222,7 @@ export type MachineModel = {
   net: NetModel | null
   disk: DiskModel | null
   gpu: GpuModel | null
+  devices?: GpuDevice[]
   battery: BatteryModel | null
   /** CPU and GPU temperature (1.5): null unless the machine is online and reports one. */
   temp: TempModel | null
