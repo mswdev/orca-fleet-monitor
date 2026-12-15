@@ -56,7 +56,7 @@ import { chartSlot } from './chart-view.mjs'
 import { frameOf } from './charts.mjs'
 import { h, s } from './dom.mjs'
 import { HISTORY_SLOTS, MAX_VOLUMES, SLOT_MS, toProcessList } from './fleet-binding.mjs'
-import { duration, size } from './format.mjs'
+import { duration, size, temperature } from './format.mjs'
 import { t } from './i18n.mjs'
 
 /** Rows drawn before "Show all N", and again after "Show fewer". */
@@ -89,6 +89,7 @@ function tilesOf(machine, now) {
         }
       : null,
     disk: diskOf(disk),
+    ...(machine.devices?.length ? { devices: machine.devices } : {}),
     gpu: gpu && finite(gpu.pct) ? { pct: gpu.pct, peak: orNull(gpu.stats?.peak), avg: orNull(gpu.stats?.avg), trend: gpu.trend ?? null, now } : null,
     battery:
       battery && battery.present && finite(battery.pct)
@@ -502,6 +503,38 @@ function disksTile(disk, parts, spoken) {
   )
 }
 
+/** Show device memory even when the driver cannot measure utilisation (for example with MIG). */
+function devicesTile(devices, fahrenheit) {
+  const common = devices.every((d) => d.name === devices[0].name) ? devices[0].name : null
+  const rows = devices.map((d) => {
+    const pct = d.percent === null ? '–' : `${pctText(d.percent)}%`
+    const temp = temperature(d.tempC, fahrenheit)
+    const used = d.usedMiB === null ? '–' : size(d.usedMiB * 2 ** 20)
+    const memory = d.totalMiB === null ? '–' : `${used} / ${size(d.totalMiB * 2 ** 20)}`
+    return h(
+      'li',
+      { class: 'fm-vol', 'data-key': `gpu:${d.index}` },
+      h('span', { class: 'fm-vol-row' },
+        h('span', { class: 'fm-vol-label', title: d.name }, common ? `GPU ${d.index}` : `GPU ${d.index} · ${d.name}`),
+        h('span', { class: 'fm-vol-pct' }, pct),
+        h('span', { class: 'fm-vol-space' }, temp)
+      ),
+      h('span', { class: 'fm-vram' },
+        h('span', { class: 'fm-ws-bar', 'aria-hidden': 'true' },
+          d.usedMiB === null ? null : h('span', { style: { width: `${100 * d.usedMiB / d.totalMiB}%` } })
+        ),
+        h('span', { class: 'fm-vol-space' }, `VRAM ${memory}`)
+      )
+    )
+  })
+  return h(
+    'div',
+    { class: 'fm-metric fm-tile fm-tile--wide fm-disks', data: { tone: 'ok' }, 'data-key': 'tile:devices' },
+    h('span', { class: 'fm-metric-label fm-gpu-model' }, `${common ?? 'NVIDIA'} × ${devices.length}`),
+    h('ul', { class: 'fm-vols' }, rows)
+  )
+}
+
 function gpuTile(gpu) {
   const avg = gpu.avg
   const peak = gpu.peak ?? gpu.pct
@@ -546,7 +579,7 @@ function batteryTile(b) {
 }
 
 /** One card of tiles; a tile the machine does not report is not drawn, and with none, no card. */
-export function tilesSection(tiles) {
+export function tilesSection(tiles, fahrenheit = false) {
   const out = []
   const names = []
   const disk = tiles.disk ? diskTile(tiles.disk) : null
@@ -556,6 +589,10 @@ export function tilesSection(tiles) {
   if (disk && !wide) out.push(disk), names.push(t('act.tilesDisk'))
   if (tiles.gpu) out.push(gpuTile(tiles.gpu)), names.push(t('act.tilesGpu'))
   if (tiles.battery) out.push(batteryTile(tiles.battery)), names.push(t('act.tilesBattery'))
+  if (tiles.devices?.length) {
+    out.push(devicesTile(tiles.devices, fahrenheit))
+    if (!tiles.gpu) names.push(t('act.tilesGpu'))
+  }
   if (disk && wide) out.push(disk), names.push(t('act.tilesDisks'))
   if (out.length === 0) return null
   const label = names.join(t('punct.comma'))

@@ -13,7 +13,8 @@
 //             counted once)
 //   GPU       about every 30 s, the busiest of /sys/class/drm/card<N>/device/gpu_busy_percent
 //             (AMD's driver) and, only where NVIDIA's driver is loaded,
-//             `nvidia-smi --query-gpu=utilization.gpu`. Intel's driver gives no figure without
+//             `nvidia-smi`, which also gives per-device readings and VRAM usage.
+//             Intel's driver gives no figure without
 //             privileges, so there is none for it. A GPU the kernel has put to sleep (a laptop's
 //             second one) is not asked: asking would wake it.
 //   battery   /sys/class/power_supply about once a minute: power source, charge, state, and
@@ -58,7 +59,8 @@ import {
   VOLUME_DEADLINE_MS,
   VOLUME_READS_MAX
 } from './mac-system.ts'
-import type { BatteryReading, MacSystem, NetReading, TempReading, VolumeReading } from './model.ts'
+import { clipText, COUNT_LIMITS, TEXT_LIMITS } from './bounds.ts'
+import type { BatteryReading, GpuDevice, MacSystem, NetReading, TempReading, VolumeReading } from './model.ts'
 
 export const PROC_NET_ROUTE_PATH = '/proc/net/route'
 export const PROC_NET_IPV6_ROUTE_PATH = '/proc/net/ipv6_route'
@@ -81,7 +83,7 @@ export const ZFS_PATHS = ['/usr/sbin/zfs', '/sbin/zfs', '/usr/local/sbin/zfs'] a
 const ZFS_MAX_BYTES = 16 * 1024
 /** A ZFS pool's name: a letter, then letters, digits, spaces and _ - . : (never an option to zfs). */
 const ZFS_POOL = /^[A-Za-z][A-Za-z0-9_.: -]{0,254}$/
-export const NVIDIA_SMI_ARGS = ['--query-gpu=utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'] as const
+export const NVIDIA_SMI_ARGS = ['--query-gpu=utilization.gpu,temperature.gpu,index,memory.used,memory.total,name', '--format=csv,noheader,nounits'] as const
 /** The main volume: `/`, except where `/` is a small read-only image (Fedora Atomic and CoreOS
  *  mount a composefs of a few MB there, always full) and the real disk is under `/sysroot` and
  *  `/var`. The first of these with at least SPACE_MIN_BYTES is taken, else the first readable. */
@@ -100,7 +102,7 @@ export const linuxSystemRunBounded: ExecFile = createRunBounded()
  *  (src/linux-processes.ts) is the only one a person writes. */
 export const MAX_FILE_BYTES = 1024 * 1024
 const MAX_DISKS = 256
-const MAX_GPUS = 16
+const MAX_GPUS = COUNT_LIMITS.gpus
 const MAX_SUPPLIES = 32
 /** The most hwmon chips and thermal zones looked at, and temperature inputs read per chip. */
 const MAX_HWMON = 128
@@ -306,33 +308,45 @@ export function parseGpuBusyPercent(text: unknown): number | null {
   return value <= 100 ? value : null
 }
 
-/** Column `column` (0 the utilisation, 1 the temperature) of each line of `nvidia-smi
- *  --query-gpu=utilization.gpu,temperature.gpu --format=csv,noheader,nounits`, one line a GPU:
- *  `<percent>, <°C>`. Each column is read on its own: a GPU that does not report one prints
- *  `[N/A]` or `[Not Supported]` there, which leaves the other as it is. An older query had the
- *  percent alone. */
-function nvidiaSmiColumn(text: unknown, column: 0 | 1): number[] {
-  if (typeof text !== 'string' || text.length > NVIDIA_SMI_MAX_BYTES) return []
-  const out: number[] = []
+function whole(cell: string | undefined, max: number): number | null {
+  return cell && /^\d{1,7}$/.test(cell) && Number(cell) <= max ? Number(cell) : null
+}
+
+/** The first two columns also support replies to the earlier one- and two-field queries.
+ *  Keep the model last so a comma in a name cannot shift a numeric field. */
+function nvidiaReading(text: unknown) {
+  const devices: GpuDevice[] = []
+  let busiest: number | null = null
+  let hottest: number | null = null
+  if (typeof text !== 'string' || text.length > NVIDIA_SMI_MAX_BYTES) return { devices, busiest, hottest }
   for (const line of text.split('\n').slice(0, MAX_GPUS)) {
-    const cells = line.split(',')
-    if (cells.length > 2) continue
-    const cell = cells[column]?.trim()
-    if (cell && /^\d{1,3}$/.test(cell)) out.push(Number(cell))
+    const cells = line.split(',').map((cell) => cell.trim())
+    if (cells.length > 2 && cells.length < 6) continue
+    const [pct, temp, id, used, total, ...model] = cells
+    const percent = whole(pct, 100)
+    const tempC = plausibleTemp(whole(temp, 999))
+    if (percent !== null) busiest = Math.max(busiest ?? 0, percent)
+    if (tempC !== null) hottest = Math.max(hottest ?? 0, tempC)
+    const index = whole(id, 65535)
+    const name = clipText(model.join(', ').replace(/^"(.*)"$/, '$1'), TEXT_LIMITS.label)
+    if (index === null || !name || devices.some((d) => d.index === index)) continue
+    const totalMiB = whole(total, 2 ** 22) || null
+    const usedMiB = totalMiB === null ? null : whole(used, totalMiB)
+    devices.push({ index, name, percent, tempC, usedMiB, totalMiB })
   }
-  return out
+  return { devices, busiest, hottest }
 }
 
-/** The busiest GPU in nvidia-smi's answer (nvidiaSmiColumn). */
 export function parseNvidiaSmi(text: unknown): number | null {
-  const values = nvidiaSmiColumn(text, 0).filter((v) => v <= 100)
-  return values.length > 0 ? Math.max(...values) : null
+  return nvidiaReading(text).busiest
 }
 
-/** The hottest GPU in nvidia-smi's answer (nvidiaSmiColumn), in °C. */
 export function parseNvidiaSmiTemp(text: unknown): number | null {
-  const values = nvidiaSmiColumn(text, 1).flatMap((v) => plausibleTemp(v) ?? [])
-  return values.length > 0 ? Math.max(...values) : null
+  return nvidiaReading(text).hottest
+}
+
+export function parseNvidiaDevices(text: unknown): GpuDevice[] {
+  return nvidiaReading(text).devices
 }
 
 // --- temperature -----------------------------------------------------------------------------
@@ -688,6 +702,7 @@ export class LinuxSystemReader {
   private diskCounters: { byName: Map<string, { read: number; write: number }>; at: number } | null = null
   private diskIo: Held<{ read: number; write: number }> | null = null
   private diskIoTriedAt = Number.NEGATIVE_INFINITY
+  private devices: Held<GpuDevice[]> | null = null
   private gpu: Held<number> | null = null
   private gpuTriedAt = Number.NEGATIVE_INFINITY
   /** The hwmon chips' and thermal zones' figures, from the temperature part. */
@@ -755,7 +770,10 @@ export class LinuxSystemReader {
   /** What is known now: each part with its age, or null where there is nothing young enough. */
   snapshot(): MacSystem | null {
     if (this.platform !== 'linux') return null
-    return systemSnapshot({ net: this.net, diskIo: this.diskIo, space: this.space, volumes: this.volumes, gpu: this.gpu, battery: this.battery, temp: heldTemp(this.sensorTemp, this.nvidiaTemp, this.mono()) }, this.mono())
+    const now = this.mono()
+    const sample = systemSnapshot({ net: this.net, diskIo: this.diskIo, space: this.space, volumes: this.volumes, gpu: this.gpu, battery: this.battery, temp: heldTemp(this.sensorTemp, this.nvidiaTemp, now) }, now)
+    if (this.devices && now - this.devices.at <= SYSTEM_MAX_AGE.gpuMs) sample.devices = this.devices.value
+    return sample
   }
 
   private async readDue(): Promise<void> {
@@ -895,11 +913,11 @@ export class LinuxSystemReader {
     this.gpuTriedAt = now
     // One after the other, as every read of a driver's file here is: see `readSupply`.
     const drm = await this.readDrmBusy()
-    const smi = await this.readNvidia()
-    const nvidia = parseNvidiaSmi(smi)
+    const { devices, busiest: nvidia, hottest } = nvidiaReading(await this.readNvidia())
+    if (devices.length) this.devices = { value: devices, at: this.mono() }
     const percent = drm === null ? nvidia : nvidia === null ? drm : Math.max(drm, nvidia)
     if (percent !== null) this.gpu = { value: percent, at: this.mono() }
-    this.nvidiaTemp = { value: parseNvidiaSmiTemp(smi), at: this.mono() }
+    this.nvidiaTemp = { value: hottest, at: this.mono() }
   }
 
   /** The CPU's and the GPU's temperature from the hwmon chips (hwmonTemps), else the CPU's

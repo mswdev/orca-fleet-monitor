@@ -16,6 +16,29 @@ const SYSTEM: MacSystem = {
 }
 const mac = () => localSample({ platform: 'darwin', macMemory: macMemory(), system: SYSTEM })
 
+describe('per-device GPU readings', () => {
+  const card = { index: 0, name: 'NVIDIA A', percent: null, tempC: 40, usedMiB: 8192, totalMiB: 16384 }
+  test('round trip, with the same summary and per-core figures on a tight budget', () => {
+    const sample = mac()
+    const devices = Array.from({ length: 16 }, (_, index) => ({ ...card, index }))
+    const detailed = { ...sample, system: { ...SYSTEM, devices } }
+    assert.deepEqual(decodeBeacon(encodeBeacon(detailed, meta))!.system?.devices, devices)
+    const old = encodeBeacon(sample, meta)!
+    assert.equal(encodeBeacon(detailed, meta, old.length), old)
+    assert.equal(decodeBeacon(old)!.system?.devices, undefined)
+  })
+
+  test('untrusted device data is bounded, and memory survives a missing aggregate', () => {
+    const raw = JSON.parse(encodeBeacon(localSample(), meta)!.slice(BEACON_PREFIX.length))
+    raw.gd = [[2, 'NVIDIA A', 101, 999, 9, 8], [2, 'duplicate'], [-1, 'invalid'], null]
+    const decode = () => decodeBeacon(BEACON_PREFIX + JSON.stringify(raw))!.system
+    assert.deepEqual(decode()?.devices, [{ ...card, index: 2, tempC: null, usedMiB: null, totalMiB: 8 }])
+    raw.gd = Array.from({ length: 25 }, (_, i) => [i, 'x'.repeat(80), 0, 42, 0, 8192])
+    assert.equal(decode()?.devices?.length, 16)
+    assert.equal(decode()?.devices?.[0]?.name.length, 64)
+  })
+})
+
 describe('the 1.2 keys', () => {
   test('round-trip, with ages and the process-line flag', () => {
     const line = encodeBeacon(mac(), { ...meta, processes: true })!

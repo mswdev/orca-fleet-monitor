@@ -6,10 +6,10 @@
 // `gp`, `bt` and `pl` in 1.2; `wm` in 1.3; `fv` in 1.4) is optional, so an older Fleet Monitor on
 // either side keeps working.
 // The process list travels in lines of its own (src/process-line.ts), which beacon readers skip.
-import { clipText, COUNT_LIMITS, firstEntries, isPluginVersion, lastEntries } from './bounds.ts'
+import { clipText, COUNT_LIMITS, firstEntries, isPluginVersion, lastEntries, TEXT_LIMITS } from './bounds.ts'
 import { groupsFit } from './core-groups.ts'
 import { isInterfaceName, MAX_VOLUMES, TEMP_MAX_C, TEMP_MIN_C, VOLUME_NAME_MAX } from './mac-system.ts'
-import type { BatteryReading, BeaconRecord, CoreGroup, DiskReading, GpuReading, LocalSample, MacMemory, MacSystem, NetReading, PressureLevel, TempReading, VolumeReading, WinMemory } from './model.ts'
+import type { BatteryReading, BeaconRecord, CoreGroup, DiskReading, GpuDevice, GpuReading, LocalSample, MacMemory, MacSystem, NetReading, PressureLevel, TempReading, VolumeReading, WinMemory } from './model.ts'
 
 export const BEACON_PREFIX = 'FLEETMON1 '
 export const BEACON_VERSION = 1
@@ -47,6 +47,8 @@ type Wire = {
   nw?: WireNet
   dk?: WireDisk
   gp?: WireGpu
+  /** NVIDIA index, model, utilisation, temperature, used and total memory in MiB. */
+  gd?: [number, string, number | null, number | null, number | null, number | null][]
   bt?: WireBattery
   /** CPU and GPU temperature (1.5). See WireTemp. */
   tp?: WireTemp
@@ -118,9 +120,9 @@ function decodeVolumes(raw: unknown): VolumeReading[] | null {
   return out.length > 0 ? out : null
 }
 
-function encodeSystem(system: MacSystem | null | undefined): Pick<Wire, 'nw' | 'dk' | 'gp' | 'bt' | 'tp' | 'wm'> {
+function encodeSystem(system: MacSystem | null | undefined): Pick<Wire, 'nw' | 'dk' | 'gp' | 'gd' | 'bt' | 'tp' | 'wm'> {
   if (!system) return {}
-  const out: Pick<Wire, 'nw' | 'dk' | 'gp' | 'bt' | 'tp' | 'wm'> = {}
+  const out: Pick<Wire, 'nw' | 'dk' | 'gp' | 'gd' | 'bt' | 'tp' | 'wm'> = {}
   const { net, disk, gpu, battery, temp, winMemory } = system
   if (net && isInterfaceName(net.iface)) out.nw = { i: net.iface, ...opt('r', net.rxBytesPerSec), ...opt('t', net.txBytesPerSec), ...opt('a', net.ageMs) }
   if (disk) {
@@ -134,6 +136,10 @@ function encodeSystem(system: MacSystem | null | undefined): Pick<Wire, 'nw' | '
       ...encodeVolumes(disk.volumes)
     }
     if (Object.keys(dk).length > 0) out.dk = dk
+  }
+  if (system.devices?.length) {
+    out.gd = system.devices.slice(0, COUNT_LIMITS.gpus).map((d) =>
+      [d.index, clipText(d.name, TEXT_LIMITS.label), d.percent, d.tempC, d.usedMiB, d.totalMiB])
   }
   if (gpu && Number.isFinite(gpu.percent)) out.gp = { u: Math.round(gpu.percent), ...opt('a', gpu.ageMs) }
   if (temp && (temp.cpuC !== null || temp.gpuC !== null || temp.gpuOff)) {
@@ -228,6 +234,16 @@ function decodeSystem(w: Record<string, unknown>): MacSystem | null {
     const age = ageOf(gp.a)
     gpu = { percent: gpuPercent, ...(age === undefined ? {} : { ageMs: age }) }
   }
+  const devices: GpuDevice[] = []
+  for (const row of firstEntries(w.gd, COUNT_LIMITS.gpus)) {
+    if (!Array.isArray(row)) continue
+    const index = within(row[0], 0, 65535)
+    const name = str(row[1], TEXT_LIMITS.label)
+    if (index === null || !Number.isInteger(index) || !name || devices.some((d) => d.index === index)) continue
+    const totalMiB = within(row[5], 1, 2 ** 22)
+    const usedMiB = totalMiB === null ? null : within(row[4], 0, totalMiB)
+    devices.push({ index, name, percent: within(row[2], 0, 100), tempC: within(row[3], TEMP_MIN_C, TEMP_MAX_C), usedMiB, totalMiB })
+  }
   let battery: BatteryReading | null = null
   const bt = record(w.bt)
   if (bt && (bt.b === 0 || bt.b === 1)) {
@@ -278,8 +294,8 @@ function decodeSystem(w: Record<string, unknown>): MacSystem | null {
       ...(age === undefined ? {} : { ageMs: age })
     }
   }
-  if (!(net || disk || gpu || battery || temp || winMemory)) return null
-  return { net, disk, gpu, battery, ...(temp ? { temp } : {}), ...(winMemory ? { winMemory } : {}) }
+  if (!(net || disk || gpu || devices.length || battery || temp || winMemory)) return null
+  return { net, disk, gpu, battery, ...(devices.length ? { devices } : {}), ...(temp ? { temp } : {}), ...(winMemory ? { winMemory } : {}) }
 }
 
 /** `mm`: bytes, except `ps` (page size), the page rates and `pl`. Only `t` and `u` are always
@@ -475,13 +491,15 @@ export function encodeBeacon(
     // with an empty string, so it is not taken for an older one.
     ...('version' in meta ? { fv: isPluginVersion(meta.version) ? meta.version : '' } : {})
   }
-  // Degrade in steps: per-core values (and the groups over them) first, then the network, disk,
+  // Shed optional device rows first to preserve the existing payload budget.
+  // Then drop per-core values and their groups, followed by the network, disk,
   // GPU, battery, temperature and Windows memory figures, then long free-text fields. The Mac
   // memory figures (about 200 characters) stay in every step: they are what health and alerts are
   // judged on.
-  const bare = { ...wire, pc: undefined, cg: undefined }
+  const summary = { ...wire, gd: undefined }
+  const bare = { ...summary, pc: undefined, cg: undefined }
   const plain = { ...bare, nw: undefined, dk: undefined, gp: undefined, bt: undefined, tp: undefined, wm: undefined }
-  const attempts: Wire[] = [wire, bare, plain, { ...plain, h: clip(wire.h, TEXT_LIMIT), m: clip(wire.m, TEXT_LIMIT), rl: clip(wire.rl, 32) }]
+  const attempts: Wire[] = [wire, ...(wire.gd ? [summary] : []), bare, plain, { ...plain, h: clip(wire.h, TEXT_LIMIT), m: clip(wire.m, TEXT_LIMIT), rl: clip(wire.rl, 32) }]
   for (const attempt of attempts) {
     const line = BEACON_PREFIX + JSON.stringify(attempt)
     if (line.length <= maxChars) {

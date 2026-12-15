@@ -431,6 +431,30 @@ describe('which disk is which', () => {
 })
 
 describe('tiles', () => {
+  test('NVIDIA devices on a paired machine retain their indices, VRAM and the temperature setting', async () => {
+    const devices = [
+      { index: 0, name: 'NVIDIA A', percent: 0, tempC: 40, usedMiB: 2048, totalMiB: 8192 },
+      { index: 2, name: XSS, percent: null, tempC: null, usedMiB: 0, totalMiB: 16384 }
+    ]
+    const v = mount(viewOf([studio({ system: { ...SYSTEM, devices, gpu: null } })], { fahrenheit: true }))
+    await activity(v, 'env-studio')
+    const tile = $(v.root, '[data-key="tile:devices"]')!
+    assert.match(text(tile), /NVIDIA × 2/)
+    assert.match(text(tile), /GPU 0 · NVIDIA A0%104 °FVRAM 2 GB \/ 8 GB/)
+    assert.match(text(tile), /GPU 2 · <img/)
+    assert.equal($(tile, 'img'), null)
+    assert.equal($(tile, '.fm-ws-bar span')!.style.getPropertyValue('width'), '25%')
+  })
+
+  test('identical cards share their model heading and retain the aggregate chart', async () => {
+    const devices = [0, 1].map((index) => ({ index, name: 'NVIDIA A', percent: 12, tempC: 42, usedMiB: null, totalMiB: null }))
+    const v = mount(viewOf([local({ system: { ...SYSTEM, devices } })]))
+    await activity(v, 'local')
+    assert.equal(text($(v.root, '.fm-gpu-model')), 'NVIDIA A × 2')
+    assert.match(text($(v.root, '[data-key="gpu:1"]')), /GPU 112%42 °CVRAM –/)
+    assert.equal(text($(v.root, '[data-key="tile:gpu"] .fm-big')), '12%')
+  })
+
   test('network, disk, GPU and battery, each with its figure, its line and its slot', async () => {
     const v = mount(viewOf([local()]))
     await activity(v, 'local')

@@ -16,6 +16,7 @@ import {
   parseDiskstats,
   parseGpuBusyPercent,
   parseMilliC,
+  parseNvidiaDevices,
   parseNvidiaSmi,
   parseNvidiaSmiTemp,
   parsePowerSupplies,
@@ -607,13 +608,39 @@ describe('LinuxSystemReader', () => {
     assert.equal(none.reader.snapshot()!.gpu, null)
   })
 
+  test('one NVIDIA query keeps each device and its VRAM, including a GPU without utilisation', async () => {
+    const pc = laptop()
+    pc.files.set('/proc/driver/nvidia/version', 'NVRM version: NVIDIA\n')
+    pc.state.smi = '0, 72, 0, 0, 32607, NVIDIA GeForce RTX 5090\n91, 53, 2, 8192, 16384, NVIDIA A\n[N/A], [N/A], 3, 10, 1024, NVIDIA B\n'
+    await pc.reader.refresh()
+    const s = pc.reader.snapshot()!
+    assert.equal(pc.state.runs.length, 1)
+    assert.equal(s.gpu?.percent, 91)
+    assert.equal(s.temp?.gpuC, 72)
+    assert.deepEqual(s.devices, [
+      { index: 0, name: 'NVIDIA GeForce RTX 5090', percent: 0, tempC: 72, usedMiB: 0, totalMiB: 32607 },
+      { index: 2, name: 'NVIDIA A', percent: 91, tempC: 53, usedMiB: 8192, totalMiB: 16384 },
+      { index: 3, name: 'NVIDIA B', percent: null, tempC: null, usedMiB: 10, totalMiB: 1024 }
+    ])
+    pc.state.t = SYSTEM_MAX_AGE.gpuMs + 1
+    assert.equal(pc.reader.snapshot()?.devices, undefined)
+  })
+
+  test('malformed fields, duplicate indices and oversized replies', () => {
+    assert.deepEqual(parseNvidiaDevices('999, 200, 4, 6, 5, "Model, A"\n1, 2, 4, 3, 4, Duplicate\n4, 3, x, 1, 2, X'), [
+      { index: 4, name: 'Model, A', percent: null, tempC: null, usedMiB: null, totalMiB: 5 }
+    ])
+    assert.deepEqual(parseNvidiaDevices('0, 45, 1, 4, 5, ' + 'x'.repeat(4096)), [])
+    assert.deepEqual(parseNvidiaDevices('45, 60'), [])
+  })
+
   test('GPU: nvidia-smi only where the NVIDIA driver is loaded, by its full path, without a shell', async () => {
     const pc = laptop()
     pc.files.set('/proc/driver/nvidia/version', 'NVRM version: NVIDIA UNIX x86_64 Kernel Module  999.99\n')
     pc.state.smi = '3\n91\n'
     await pc.reader.refresh()
     assert.deepEqual(pc.state.runs, [[NVIDIA_SMI_PATH, ...NVIDIA_SMI_ARGS]])
-    assert.deepEqual(pc.state.runs[0], ['/usr/bin/nvidia-smi', '--query-gpu=utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'])
+    assert.deepEqual(pc.state.runs[0], ['/usr/bin/nvidia-smi', '--query-gpu=utilization.gpu,temperature.gpu,index,memory.used,memory.total,name', '--format=csv,noheader,nounits'])
     assert.equal(pc.reader.snapshot()!.gpu?.percent, 91, 'the busiest of the AMD card (20) and the NVIDIA ones')
     // nvidia-smi fails: the AMD figure still stands.
     pc.state.smi = null

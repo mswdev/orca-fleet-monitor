@@ -94,6 +94,16 @@ export type DiskReading = {
   volumes?: VolumeReading[]
 }
 
+/** One NVIDIA device. The driver may report memory even when utilisation is unavailable. */
+export type GpuDevice = {
+  index: number
+  name: string
+  percent: number | null
+  tempC: number | null
+  usedMiB: number | null
+  totalMiB: number | null
+}
+
 /** The busiest GPU's utilisation. A Mac: `ioreg`'s "Device Utilization %" (Apple silicon and most
  *  Intel GPUs). Linux: the driver's `gpu_busy_percent` (AMD) or `nvidia-smi`; Intel reports none.
  *  Windows: its busiest engine, from the "GPU Engine" counters, as Task Manager shows one figure. */
@@ -160,6 +170,7 @@ export type MacSystem = {
   net: NetReading | null
   disk: DiskReading | null
   gpu: GpuReading | null
+  devices?: GpuDevice[]
   battery: BatteryReading | null
   /** CPU and GPU temperature (1.5); absent where none could be read. */
   temp?: TempReading | null
