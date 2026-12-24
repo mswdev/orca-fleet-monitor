@@ -151,7 +151,8 @@ export type MachineModel = {
   cpu: {
     /** With `estimated`, null means the machine reports no load average, so no estimate. */
     pct: number | null
-    /** Basic tier: estimated from the 1-minute load average, not measured, never judged. */
+    /** `basic` tier without a measured `host.cpuUsagePercent` from Orca: estimated from the
+     *  1-minute load average, not measured, never judged. */
     estimated: boolean
     tone: Level
     trend: Trend

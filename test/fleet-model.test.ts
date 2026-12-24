@@ -252,6 +252,20 @@ describe('toFleet', () => {
     assert.equal(m.cpu.tone, 'ok')
   })
 
+  test('a basic machine whose diagnostics measured its CPU is not estimated: judged and coloured as measured', () => {
+    const m = only(
+      machine({
+        tier: 'basic',
+        cpu: { percent: 96, source: 'orca', perCore: null, groups: null },
+        health: { level: 'critical', reasons: ['CPU 96% ≥ 95%'], cpu: 'critical', memory: 'ok' },
+        beacon: { state: 'absent', ageMs: null, seq: null, pluginKey: null, remotePlugin: 'absent' }
+      })
+    )
+    assert.equal(m.cpu.estimated, false)
+    assert.equal(m.cpu.tone, 'critical')
+    assert.deepEqual(m.cpu.rule?.map((r) => r.at), [70, 85, 95])
+  })
+
   test('the install command uses the launcher this computer has, and the id for a name two machines share', () => {
     const basicMachine = (id: string, name: string) =>
       machine({ id, name, tier: 'basic', cpu: { percent: 1, source: 'load', perCore: null, groups: null }, beacon: { state: 'absent', ageMs: null, seq: null, pluginKey: null, remotePlugin: 'absent' } })

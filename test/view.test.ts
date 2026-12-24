@@ -215,6 +215,21 @@ describe('a machine', () => {
     assert.match(text(v.root), /does not count towards health/)
   })
 
+  test('a basic machine whose Orca measures CPU shows it as measured, with no estimate label or note', () => {
+    const measured = basic({
+      cpu: { percent: 40, source: 'orca', perCore: null, groups: null },
+      health: { level: 'ok', reasons: [], cpu: 'ok', memory: 'ok' }
+    })
+    const v = mount(viewOf([local(), measured]))
+    const card = $(v.root, '[data-action="open"][data-id="env-a"]')!
+    assert.equal($(card, '.fm-metric')?.getAttribute('data-tone'), 'ok')
+    assert.match(card.getAttribute('aria-label') ?? '', /CPU 40%/)
+    assert.equal(/estimated|no CPU estimate/.test(card.getAttribute('aria-label') ?? ''), false)
+    v.handle.show('env-a')
+    assert.equal($(v.root, '[data-key="cpu"] .fm-big')?.textContent, '40%')
+    assert.equal(/estimate/i.test(text(v.root)), false, 'no estimate note or chart title')
+  })
+
   test('a machine without a load average has no estimate rather than 0%', () => {
     const v = mount(viewOf([local(), basic({ cpu: { percent: null, source: 'load', perCore: null, groups: null }, load: null })]))
     v.handle.show('env-a')

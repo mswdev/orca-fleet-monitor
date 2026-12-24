@@ -3,6 +3,7 @@ import { decodeBeacon, encodeBeacon } from '../src/beacon.ts'
 import { DEFAULT_HEALTH } from '../src/health.ts'
 import { backfillPoints, historyPointOf, loadEstimate, mergeMachine, type MergeInput } from '../src/merge.ts'
 import { parseDiagnostics, parseEnvelope } from '../src/parse.ts'
+import type { DiagnosticsSample } from '../src/model.ts'
 import { fixtureText, localSample, macMemory } from './helpers.ts'
 
 const diag = parseDiagnostics(parseEnvelope(fixtureText('diagnostics-remote.json')))!
@@ -164,6 +165,44 @@ describe('remote machine', () => {
     assert.equal(m.cpu.percent, null)
     assert.equal(m.memory, null)
     assert.equal(m.tier, 'basic')
+  })
+})
+
+describe('CPU Orca measured in its diagnostics (host.cpuUsagePercent)', () => {
+  const withCpu = (cpuUsagePercent: number | null, over: Partial<DiagnosticsSample['host']> = {}) => ({
+    ...diag,
+    host: { ...diag.host, ...over, cpuUsagePercent }
+  })
+
+  test('a measured percent is used as measured CPU, judged, and kept out of the estimate mark', () => {
+    const m = mergeMachine(base({ diag: withCpu(40) }))
+    assert.deepEqual(m.cpu, { percent: 40, source: 'orca', perCore: null, groups: null })
+    assert.deepEqual([m.health.level, m.health.cpu, m.health.memory], ['ok', 'ok', 'ok'])
+    assert.deepEqual(historyPointOf(m, 6), { t: 6, cpu: 40, mem: 50 }, 'measured: not marked cpuEst')
+    const hot = mergeMachine(base({ diag: withCpu(90) }))
+    assert.deepEqual([hot.cpu.source, hot.health.level, hot.health.cpu], ['orca', 'strained', 'strained'])
+    assert.deepEqual(hot.health.reasons, ['CPU 90% ≥ 85%'], 'now judged on CPU as measured')
+  })
+
+  test('a measured 0 is an idle reading, not missing', () => {
+    const m = mergeMachine(base({ diag: withCpu(0, { load1: 0, availableMemorySource: 'free-memory' }) }))
+    assert.deepEqual(m.cpu, { percent: 0, source: 'orca', perCore: null, groups: null })
+    assert.deepEqual([m.health.level, m.health.cpu], ['ok', 'ok'])
+    assert.deepEqual(historyPointOf(m, 6), { t: 6, cpu: 0, mem: 50 })
+  })
+
+  test('a basic Windows host gets measured CPU, keeps its free-memory figure, and still has no load', () => {
+    const m = mergeMachine(base({ diag: withCpu(25, { load1: 0, availableMemorySource: 'free-memory' }) }))
+    assert.deepEqual(m.cpu, { percent: 25, source: 'orca', perCore: null, groups: null })
+    assert.equal(m.load, null)
+    assert.deepEqual([m.memory?.source, m.memory?.reliable, m.memory?.percent], ['orca', true, 50])
+  })
+
+  test('null falls back to the load estimate, or to no estimate on Windows', () => {
+    const linux = mergeMachine(base({ diag: withCpu(null) }))
+    assert.deepEqual(linux.cpu, { percent: 75, source: 'load', perCore: null, groups: null })
+    const windows = mergeMachine(base({ diag: withCpu(null, { load1: 0, availableMemorySource: 'free-memory' }) }))
+    assert.deepEqual(windows.cpu, { percent: null, source: 'load', perCore: null, groups: null })
   })
 })
 
