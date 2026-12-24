@@ -141,8 +141,9 @@ function memoryParts(memory: MemoryInput, thresholds: HealthThresholds, rules: M
 }
 
 /** The worse of the CPU and memory levels, with the reasons that set it. Only measured CPU is
- *  judged: an estimate from the load average (`source: 'load'`, the basic tier) never sets a
- *  level, so a basic machine is judged on its memory alone. */
+ *  judged: an estimate from the load average (`source: 'load'`, the basic tier where Orca does
+ *  not report a measured `host.cpuUsagePercent`) never sets a level, so such a machine is judged
+ *  on its memory alone. */
 export function assessHealth(
   input: {
     online: boolean
@@ -234,9 +235,10 @@ export function memorySummary(memory: MemoryInput | null | undefined): string {
     : t(pressure ? 'summary.pressure' : 'summary.memory', { pct })
 }
 
-/** CPU read by a sampler (here or in a remote's beacon), as opposed to estimated from load. */
+/** CPU read by a sampler (here or in a remote's beacon) or measured in Orca's diagnostics, as
+ *  opposed to estimated from load. */
 export function isMeasuredCpu(source: string | null): boolean {
-  return source === 'sampler' || source === 'beacon'
+  return source === 'sampler' || source === 'beacon' || source === 'orca'
 }
 
 /** Measured CPU, or 0 where there is only an estimate (which never ranks a machine). */

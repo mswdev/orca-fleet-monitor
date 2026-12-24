@@ -65,6 +65,24 @@ describe('parseDiagnostics', () => {
     })
   })
 
+  test("keeps Orca's measured host CPU percent, including an idle 0, and drops anything unusable", () => {
+    const withCpu = (cpuUsagePercent: unknown, omit = false) => {
+      const host: Record<string, unknown> = { totalMemory: 100, availableMemory: 50, usedMemory: 50, cpuCoreCount: 4, loadAverage1m: 0 }
+      if (!omit) host.cpuUsagePercent = cpuUsagePercent
+      return parseDiagnostics(parseEnvelope(JSON.stringify({ ok: true, result: { host } })))
+    }
+    assert.equal(withCpu(37.5)?.host.cpuUsagePercent, 37.5)
+    assert.equal(withCpu(0)?.host.cpuUsagePercent, 0, 'a measured idle is 0, not missing')
+    assert.equal(withCpu(100)?.host.cpuUsagePercent, 100)
+    for (const bad of [null, -0.1, 100.1, 1e300, '50', true, {}, []]) {
+      const sample = withCpu(bad)
+      assert.equal(sample?.host.cpuUsagePercent, undefined, `rejects ${String(bad)}`)
+      assert.equal('cpuUsagePercent' in (sample?.host ?? {}), false, `leaves ${String(bad)} out of the host`)
+    }
+    const older = withCpu(undefined, true)
+    assert.equal(older && 'cpuUsagePercent' in older.host, false, 'older Orca has no field')
+  })
+
   test('refuses an answer without a host block, and error envelopes', () => {
     assert.equal(parseDiagnostics(parseEnvelope('{"ok":true,"result":{"app":{}}}')), null)
     assert.equal(parseDiagnostics(parseEnvelope(fixtureText('error-unknown-environment.json'))), null)

@@ -37,6 +37,11 @@ test('a CPU estimate from the load average never sets a level', () => {
   assert.equal(alone.level, 'unknown', 'with nothing else measured there is no level')
 })
 
+test('CPU Orca measured in its diagnostics is judged like a sampler', () => {
+  const h = assessHealth({ online: true, cpu: { percent: 90, source: 'orca' }, memory: memory(10) }, DEFAULT_HEALTH)
+  assert.deepEqual([h.level, h.cpu, h.memory, h.reasons], ['strained', 'strained', 'ok', ['CPU 90% ≥ 85%']])
+})
+
 test('each metric keeps its own level, judged on its own thresholds', () => {
   const h = assessHealth({ online: true, cpu: { percent: 72, source: 'sampler' }, memory: memory(80) }, DEFAULT_HEALTH)
   assert.deepEqual([h.level, h.cpu, h.memory], ['busy', 'busy', 'busy'])

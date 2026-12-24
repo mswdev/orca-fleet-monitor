@@ -350,6 +350,22 @@ describe('statusBarView', () => {
     assert.match(v.tooltip, /Basic Box: ok · CPU ~100% \(estimate\) · mem 20%/)
   })
 
+  test('a measured CPU from a basic machine\'s diagnostics is shown and judged without the estimate mark', () => {
+    const measured = mergeMachine({
+      id: 'env-m', name: 'Measured Box', kind: 'remote', now: 0, status: 'online', lastSeenAt: 0, latencyMs: 1, error: null,
+      diag: {
+        collectedAt: 1, runtimeId: null,
+        host: { totalMemory: 100, availableMemory: 80, usedMemory: 20, memoryPercent: 20, availableMemorySource: 'free-memory', cores: 4, load1: 0, cpuUsagePercent: 90 },
+        app: { cpu: 0, memory: 0 }, totalCpu: 0, totalMemory: 0, workspaces: []
+      },
+      health: DEFAULT_HEALTH
+    })
+    const v = statusBarView([machine('local'), measured])
+    assert.equal(v.text, 'Measured Box strained')
+    assert.equal(v.tone, 'warning')
+    assert.match(v.tooltip, /Measured Box: strained \(CPU 90% ≥ 85%\) · CPU 90% · mem 20%/)
+  })
+
   test('with background monitoring off and no panel, only this computer is summed up', () => {
     const v = statusBarView([machine('local'), machine('env-a', { cpu: 99, name: 'Hot Box' })], { remotesPaused: true })
     assert.equal(v.text, '1 machine ok')

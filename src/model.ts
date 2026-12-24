@@ -355,6 +355,9 @@ export type DiagnosticsSample = {
     availableMemorySource: string
     cores: number
     load1: number
+    /** Whole-machine busy percent Orca measured for this snapshot (stablyai/orca#72780).
+     *  Absent or null when that Orca does not measure it; 0 is a measured idle, not missing. */
+    cpuUsagePercent?: number | null
   }
   /** Orca's own processes (main, renderer, helpers). cpu is percent of one core. */
   app: { cpu: number; memory: number }
@@ -446,11 +449,12 @@ export type MachineState = {
     uptimeSec: number | null
   }
   cpu: {
-    /** Whole-machine busy percent: measured (`sampler`, `beacon`) or estimated from load (`load`).
-     *  An estimate is never used to judge health. With `load` and null, the machine reports no
-     *  load average (Windows), so there is no estimate either. */
+    /** Whole-machine busy percent: measured (`sampler`, `beacon`, or Orca's own diagnostics as
+     *  `orca`) or estimated from load (`load`). An estimate is never used to judge health. With
+     *  `load` and null, the machine reports no load average (Windows), so there is no estimate
+     *  either. */
     percent: number | null
-    source: 'sampler' | 'beacon' | 'load' | null
+    source: 'sampler' | 'beacon' | 'orca' | 'load' | null
     perCore: number[] | null
     /** How `perCore` splits by core kind; null means one group. */
     groups: CoreGroup[] | null

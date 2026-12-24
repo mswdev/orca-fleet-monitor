@@ -98,8 +98,9 @@ export function processAvailability(input: Pick<MergeInput, 'kind' | 'status' | 
   return line ? { state: 'top', reason: null, takenAt: line.takenAt, ...last } : { state: 'waiting', reason: null, takenAt: null, ...last }
 }
 
-/** CPU estimated from the 1-minute load average when nothing measures it directly. Load is not
- *  CPU use (it counts waiting threads too), so this is shown labelled and never judged. */
+/** CPU estimated from the 1-minute load average when Orca does not measure it (`host.cpuUsagePercent`
+ *  absent or null). Load is not CPU use (it counts waiting threads too), so this is shown labelled
+ *  and never judged. */
 export function loadEstimate(load1: number, cores: number): number {
   return clampPercent((load1 / Math.max(1, cores)) * 100)
 }
@@ -133,8 +134,15 @@ export function mergeMachine(input: MergeInput): MachineState {
       groups: fresh.perCore ? fresh.coreGroups : null
     }
   } else if (diag) {
-    const reported = loadReported(diag.host, beacon?.latest?.platform ?? null)
-    cpu = { percent: reported ? loadEstimate(diag.host.load1, diag.host.cores) : null, source: 'load', perCore: null, groups: null }
+    const measured = diag.host.cpuUsagePercent
+    // Orca's own host measurement (stablyai/orca#72780): whole-machine busy percent, judged as
+    // measured. Older Orca has none here, so the load estimate (or none on Windows) stands.
+    if (typeof measured === 'number' && Number.isFinite(measured) && measured >= 0 && measured <= 100) {
+      cpu = { percent: measured, source: 'orca', perCore: null, groups: null }
+    } else {
+      const reported = loadReported(diag.host, beacon?.latest?.platform ?? null)
+      cpu = { percent: reported ? loadEstimate(diag.host.load1, diag.host.cores) : null, source: 'load', perCore: null, groups: null }
+    }
   }
 
   // Memory, best first: a Mac's own reading (this computer's sampler, or a fresh beacon from a Mac

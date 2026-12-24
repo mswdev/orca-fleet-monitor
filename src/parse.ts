@@ -76,6 +76,10 @@ const MAX_CORES = 4_096
 const MAX_LOAD = 1_000_000
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+/** A measured percentage: 0 is idle and kept; null, absent or out of 0–100 is not a reading. */
+function measuredPercent(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
+}
 
 /** `orca diagnostics memory --json` → a sample, or null when the answer lacks its host block. */
 export function parseDiagnostics(envelope: Envelope): DiagnosticsSample | null {
@@ -92,6 +96,7 @@ export function parseDiagnostics(envelope: Envelope): DiagnosticsSample | null {
   const total = bytes(host.totalMemory)
   const available = Math.min(total, bytes(host.availableMemory, bytes(host.freeMemory)))
   const used = Math.min(total, bytes(host.usedMemory, total - available))
+  const cpuUsagePercent = measuredPercent(host.cpuUsagePercent)
   const app = record(result.app)
   const workspaces: WorkspaceUsage[] = firstEntries(result.worktrees, COUNT_LIMITS.workspaces).map((entry) => {
     const w = record(entry)
@@ -115,7 +120,8 @@ export function parseDiagnostics(envelope: Envelope): DiagnosticsSample | null {
       memoryPercent: boundedNumber(host.memoryUsagePercent, 0, 100, total > 0 ? (used / total) * 100 : 0),
       availableMemorySource: text(host.availableMemorySource, 'unknown', TEXT_LIMITS.label),
       cores: Math.round(boundedNumber(host.cpuCoreCount, 1, MAX_CORES, 1)),
-      load1: boundedNumber(host.loadAverage1m, 0, MAX_LOAD, 0)
+      load1: boundedNumber(host.loadAverage1m, 0, MAX_LOAD, 0),
+      ...(cpuUsagePercent !== null ? { cpuUsagePercent } : {})
     },
     app: { cpu: share(app.cpu), memory: bytes(app.memory) },
     totalCpu: share(result.totalCpu),
