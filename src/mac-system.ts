@@ -9,8 +9,13 @@
 //             about once a minute, and `statfs` of each local volume it lists that Finder shows;
 //             `ioreg -r -d 1 -c IOBlockStorageDriver` about every 20 s: bytes read and written
 //             per second, summed over every disk, as Activity Monitor's Disk tab sums them
-//   GPU       `ioreg -r -d 1 -c IOAccelerator` about every 30 s: "Device Utilization %", the
-//             busiest GPU when there are several
+//   GPU       `ioreg -r -d 1 -c IOAccelerator` about every 30 s, or with every reading while a
+//             panel is open: "Device Utilization %" of the busiest GPU when there are several, with
+//             its model, core count, renderer and tiler load and memory in use
+//   power     on Apple silicon, while a panel is open, about every 10 s: the GPU's power and clock
+//             from IOReport, the library `powermetrics` and btop read, through `osascript`
+//             (MAC_GPU_POWER_SCRIPT). It is not a public API: where it gives nothing, both figures
+//             are left out, and after POWER_TRIES such runs it is asked only every TEMP_RETRY_MS
 //   battery   `pmset -g batt` about once a minute: power source, charge, state, time remaining
 //   temp      the SMC about every 30 s, through `osascript -l JavaScript` (MAC_TEMP_SCRIPT): the
 //             hottest CPU core and GPU sensor, from the keys this Mac's chip has (SMC_KEYS),
@@ -42,6 +47,7 @@ const TIMEOUT_MS = 2_000
  *  many commands running, or stopped by security software) is asked every TEMP_RETRY_MS instead. */
 export const TEMP_TRIES = 3
 export const TEMP_RETRY_MS = 10 * 60_000
+export const POWER_TRIES = 3
 /** This reader's own bounded runner, apart from the memory reads' (src/mac-memory.ts). */
 export const systemRunBounded: ExecFile = createRunBounded()
 /** ioreg prints every property of each matching object: about 45 KB for one Apple GPU. */
@@ -53,6 +59,9 @@ export const SYSTEM_CADENCE = {
   routeMs: 60_000,
   diskIoMs: 20_000,
   gpuMs: 30_000,
+  /** With a panel open. Just under the 5 s reading, so timer jitter does not skip one. */
+  gpuLiveMs: 4_500,
+  gpuPowerMs: 9_500,
   tempMs: 30_000,
   batteryMs: 60_000,
   spaceMs: 60_000
@@ -61,6 +70,7 @@ export const SYSTEM_MAX_AGE = {
   netMs: 12_000,
   diskIoMs: 50_000,
   gpuMs: 70_000,
+  gpuPowerMs: 25_000,
   tempMs: 70_000,
   batteryMs: 180_000,
   spaceMs: 180_000
@@ -147,19 +157,149 @@ export function parseDiskStats(text: unknown): Map<string, { read: number; write
   return out
 }
 
-/** The busiest GPU's "Device Utilization %" from `ioreg -r -d 1 -c IOAccelerator`, or null when
- *  no accelerator reports one (some Intel GPUs, virtual machines). */
-export function parseGpu(text: unknown): number | null {
+/** What `ioreg` says about one GPU. */
+export type MacGpu = Pick<GpuReading, 'percent' | 'model' | 'cores' | 'rendererPct' | 'tilerPct' | 'memoryBytes'>
+
+const percentIn = (line: string, key: string): number | null => {
+  const match = new RegExp(`"${key} Utilization %"=(\\d{1,3})\\b`).exec(line)
+  const value = match ? Number(match[1]) : Number.NaN
+  return value >= 0 && value <= 100 ? value : null
+}
+
+/** The busiest GPU in `ioreg -r -d 1 -c IOAccelerator`, or null when no accelerator reports its
+ *  "Device Utilization %" (some Intel GPUs, virtual machines). Each figure beyond that is left out
+ *  where the GPU does not give it. */
+export function parseGpu(text: unknown): MacGpu | null {
   if (typeof text !== 'string' || text.length > IOREG_MAX_BYTES) return null
-  let best: number | null = null
-  for (const line of text.split('\n')) {
-    if (!/^\s*"PerformanceStatistics" = \{/.test(line)) continue
-    const match = /"Device Utilization %"=(\d{1,3})\b/.exec(line)
-    const value = match ? Number(match[1]) : Number.NaN
-    if (value >= 0 && value <= 100) best = best === null ? value : Math.max(best, value)
+  let best: MacGpu | null = null
+  // One block of properties for each accelerator, under its `+-o` line.
+  for (const block of text.split(/^\+-o /m)) {
+    const stats = /^\s*"PerformanceStatistics" = \{.*$/m.exec(block)?.[0]
+    if (!stats) continue
+    const percent = percentIn(stats, 'Device')
+    if (percent === null || (best && best.percent >= percent)) continue
+    const model = /^\s*"model" = "([^"\n]{1,64})"/m.exec(block)?.[1]
+    const cores = Number(/^\s*"gpu-core-count" = (\d{1,4})\s*$/m.exec(block)?.[1] ?? Number.NaN)
+    const renderer = percentIn(stats, 'Renderer')
+    const tiler = percentIn(stats, 'Tiler')
+    const memory = Number(/"In use system memory"=(\d{1,16})\b/.exec(stats)?.[1] ?? Number.NaN)
+    best = {
+      percent,
+      ...(model ? { model } : {}),
+      ...(cores > 0 ? { cores } : {}),
+      ...(renderer === null ? {} : { rendererPct: renderer }),
+      ...(tiler === null ? {} : { tilerPct: tiler }),
+      ...(Number.isSafeInteger(memory) && memory > 0 ? { memoryBytes: memory } : {})
+    }
   }
   return best
 }
+
+/** The GPU's power and clock from MAC_GPU_POWER_SCRIPT's answer, `{ "w": 1.2, "mhz": 870 }`. Each
+ *  is null when out of range; null altogether when the answer has neither. */
+export function parseGpuPower(text: unknown): { powerW: number | null; clockMHz: number | null } | null {
+  if (typeof text !== 'string' || text.length > 1024) return null
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const { w, mhz } = raw as { w?: unknown; mhz?: unknown }
+  const powerW = typeof w === 'number' && w >= 0 && w <= 1_000 ? w : null
+  const clockMHz = typeof mhz === 'number' && mhz >= 1 && mhz <= 10_000 ? Math.round(mhz) : null
+  return powerW === null && clockMHz === null ? null : { powerW, clockMHz }
+}
+
+/**
+ * Samples IOReport twice, half a second apart. Power is the energy the "Energy Model" group's "GPU
+ * Energy" channel counted over that time. The clock is the mean of the frequencies the "GPU
+ * Performance States" channel `GPUPH` spent it at (states P1, P2, …, the time off left out), with
+ * each state's frequency from the `pmgr` node's "voltage-states9-sram" (pairs of 32-bit frequency
+ * and voltage, the entries with no frequency left out).
+ */
+export const MAC_GPU_POWER_SCRIPT = `function run() {
+ObjC.import('Foundation'); ObjC.import('IOKit');
+$.NSBundle.bundleWithPath('/usr/lib/libIOReport.dylib');
+ObjC.bindFunction('IOReportCopyChannelsInGroup', ['id', ['id', 'id', 'unsigned long long', 'unsigned long long', 'unsigned long long']]);
+ObjC.bindFunction('IOReportCreateSubscription', ['void *', ['void *', 'id', 'void **', 'unsigned long long', 'void *']]);
+ObjC.bindFunction('IOReportCreateSamples', ['id', ['void *', 'id', 'void *']]);
+ObjC.bindFunction('IOReportCreateSamplesDelta', ['id', ['id', 'id', 'void *']]);
+ObjC.bindFunction('IOReportChannelGetChannelName', ['id', ['id']]);
+ObjC.bindFunction('IOReportChannelGetUnitLabel', ['id', ['id']]);
+ObjC.bindFunction('IOReportSimpleGetIntegerValue', ['long long', ['id', 'int']]);
+ObjC.bindFunction('IOReportStateGetCount', ['int', ['id']]);
+ObjC.bindFunction('IOReportStateGetNameForIndex', ['id', ['id', 'int']]);
+ObjC.bindFunction('IOReportStateGetResidency', ['long long', ['id', 'int']]);
+ObjC.bindFunction('IOServiceNameMatching', ['id', ['char *']]);
+ObjC.bindFunction('IOServiceGetMatchingService', ['unsigned int', ['unsigned int', 'id']]);
+ObjC.bindFunction('IORegistryEntryCreateCFProperty', ['id', ['unsigned int', 'id', 'void *', 'unsigned int']]);
+ObjC.bindFunction('IOObjectRelease', ['int', ['unsigned int']]);
+function frequencies() {
+  var node = $.IOServiceGetMatchingService(0, $.IOServiceNameMatching('pmgr'));
+  if (!node) return [];
+  var data = $.IORegistryEntryCreateCFProperty(node, $('voltage-states9-sram'), null, 0);
+  $.IOObjectRelease(node);
+  if (!data || data.isNil()) return [];
+  // Base64, not \`description\`: that one cuts long data short.
+  var A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  var text = ObjC.unwrap(data.base64EncodedStringWithOptions(0)).replace(/=+$/, ''), bytes = [], bits = 0, held = 0;
+  for (var c = 0; c < text.length; c++) {
+    held = (held << 6 | A.indexOf(text[c])) & 0xffffff; bits += 6;
+    if (bits >= 8) { bits -= 8; bytes.push(held >> bits & 255); }
+  }
+  var out = [];
+  for (var i = 0; i + 8 <= bytes.length; i += 8) {
+    var hz = (bytes[i] | bytes[i + 1] << 8 | bytes[i + 2] << 16 | bytes[i + 3] << 24) >>> 0;
+    if (hz > 0) out.push(hz / 1e6);
+  }
+  return out;
+}
+var energy = $.IOReportCopyChannelsInGroup($('Energy Model'), $(), 0, 0, 0);
+var states = $.IOReportCopyChannelsInGroup($('GPU Stats'), $('GPU Performance States'), 0, 0, 0);
+function sampler(channels) {
+  if (!channels || channels.isNil()) return null;
+  var wanted = channels.mutableCopy;
+  var sub = $.IOReportCreateSubscription(null, wanted, Ref(), 0, null);
+  return function () { return $.IOReportCreateSamples(sub, wanted, null); };
+}
+var takes = [sampler(energy), sampler(states)];
+var before = takes.map(function (take) { return take && take(); });
+var started = Date.now();
+delay(0.5);
+var after = takes.map(function (take) { return take && take(); });
+var seconds = (Date.now() - started) / 1000;
+function each(k, fn) {
+  if (!takes[k]) return;
+  var items = $.IOReportCreateSamplesDelta(before[k], after[k], null).objectForKey('IOReportChannels');
+  for (var i = 0; i < items.count; i++) {
+    var item = items.objectAtIndex(i);
+    fn(item, ObjC.unwrap($.IOReportChannelGetChannelName(item)));
+  }
+}
+var answer = {};
+each(0, function (item, name) {
+  if (name !== 'GPU Energy') return;
+  var unit = String(ObjC.unwrap($.IOReportChannelGetUnitLabel(item))).trim();
+  var per = unit === 'nJ' ? 1e9 : unit === 'uJ' ? 1e6 : unit === 'mJ' ? 1e3 : 0;
+  if (per && seconds > 0) answer.w = Math.round($.IOReportSimpleGetIntegerValue(item, 0) / per / seconds * 100) / 100;
+});
+var table = frequencies();
+each(1, function (item, name) {
+  if (name !== 'GPUPH') return;
+  var time = 0, sum = 0;
+  for (var k = 0; k < $.IOReportStateGetCount(item); k++) {
+    var p = /^P([0-9]+)$/.exec(ObjC.unwrap($.IOReportStateGetNameForIndex(item, k)));
+    var mhz = p && table[Number(p[1]) - 1];
+    if (!mhz) continue;
+    var spent = Number($.IOReportStateGetResidency(item, k));
+    time += spent; sum += spent * mhz;
+  }
+  if (time > 0) answer.mhz = Math.round(sum / time);
+});
+return JSON.stringify(answer);
+}`
 
 /** The lowest and highest temperature kept, in °C, on every platform: a sensor that reads 0 is
  *  not there, and a key that is not a temperature can read anything. */
@@ -614,6 +754,9 @@ export type HeldSystem = {
   /** Every local volume, where the platform's reader lists them. */
   volumes?: Held<VolumeReading[]> | null
   gpu: Held<number> | null
+  /** What a Mac reads about its GPU beyond how busy it is, each with its own age. */
+  gpuDetail?: Held<Omit<MacGpu, 'percent'>> | null
+  gpuPower?: Held<{ powerW: number | null; clockMHz: number | null }> | null
   battery: Held<BatteryReading> | null
   /** CPU and GPU temperature, where the platform's reader reads them. */
   temp?: Held<TempReading> | null
@@ -649,7 +792,21 @@ export function systemSnapshot(held: HeldSystem, now: number): MacSystem {
     }
   }
   const gpuAge = age(held.gpu, SYSTEM_MAX_AGE.gpuMs)
-  const gpu: GpuReading | null = held.gpu && gpuAge !== null ? withAge({ percent: held.gpu.value }, gpuAge, 'ageMs') : null
+  const powerAge = age(held.gpuPower ?? null, SYSTEM_MAX_AGE.gpuPowerMs)
+  const power = powerAge !== null && held.gpuPower ? held.gpuPower.value : null
+  const gpu: GpuReading | null =
+    held.gpu && gpuAge !== null
+      ? withAge(
+          {
+            percent: held.gpu.value,
+            ...held.gpuDetail?.value,
+            ...(power && power.powerW !== null ? { powerW: power.powerW } : {}),
+            ...(power && power.clockMHz !== null ? { clockMHz: power.clockMHz } : {})
+          },
+          gpuAge,
+          'ageMs'
+        )
+      : null
   const batteryAge = age(held.battery, SYSTEM_MAX_AGE.batteryMs)
   const battery = held.battery && batteryAge !== null ? withAge(held.battery.value, batteryAge, 'ageMs') : null
   const tempAge = age(held.temp ?? null, SYSTEM_MAX_AGE.tempMs)
@@ -703,6 +860,15 @@ export class MacSystemReader {
   private diskIoTriedAt = Number.NEGATIVE_INFINITY
   private gpu: Held<number> | null = null
   private gpuTriedAt = Number.NEGATIVE_INFINITY
+  private gpuDetail: Held<Omit<MacGpu, 'percent'>> | null = null
+  private gpuPower: Held<{ powerW: number | null; clockMHz: number | null }> | null = null
+  private gpuPowerTriedAt = Number.NEGATIVE_INFINITY
+  private gpuPowerMisses = 0
+  private gpuPowerRunning = false
+  /** IOReport's GPU channels and frequency table are Apple silicon's. */
+  private readonly appleSilicon: boolean
+  /** A panel is open here, so the GPU is worth reading often. */
+  private panelOpen = false
   private battery: Held<BatteryReading> | null = null
   private batteryTriedAt = Number.NEGATIVE_INFINITY
   private temp: Held<TempReading> | null = null
@@ -747,7 +913,13 @@ export class MacSystemReader {
     this.platform = options.platform ?? process.platform
     this.heavyAllowed = options.heavyAllowed ?? (() => true)
     this.volumeName = options.volumeName ?? (() => macMainVolumeName())
-    this.smcKeys = smcKeysFor(options.cpuModel ?? cpus()[0]?.model)
+    const cpuModel = options.cpuModel ?? cpus()[0]?.model
+    this.smcKeys = smcKeysFor(cpuModel)
+    this.appleSilicon = /^Apple /.test(cpuModel ?? '')
+  }
+
+  setPanelOpen(open: boolean): void {
+    this.panelOpen = open
   }
 
   /** Reads what is due. A refresh still running is joined, not started again. */
@@ -762,7 +934,7 @@ export class MacSystemReader {
   /** What is known now: each part with its age, or null where there is nothing young enough. */
   snapshot(): MacSystem | null {
     if (this.platform !== 'darwin') return null
-    return systemSnapshot({ net: this.net, diskIo: this.diskIo, space: this.space, volumes: this.volumes, gpu: this.gpu, battery: this.battery, temp: this.temp }, this.mono())
+    return systemSnapshot({ net: this.net, diskIo: this.diskIo, space: this.space, volumes: this.volumes, gpu: this.gpu, gpuDetail: this.gpuDetail, gpuPower: this.gpuPower, battery: this.battery, temp: this.temp }, this.mono())
   }
 
   private async readDue(): Promise<void> {
@@ -775,7 +947,10 @@ export class MacSystemReader {
       jobs.push(this.readNet())
     }
     if (heavy && due(this.diskIoTriedAt, now, SYSTEM_CADENCE.diskIoMs)) jobs.push(this.readDiskIo(now))
-    if (heavy && due(this.gpuTriedAt, now, SYSTEM_CADENCE.gpuMs)) jobs.push(this.readGpu(now))
+    if (heavy && due(this.gpuTriedAt, now, this.panelOpen ? SYSTEM_CADENCE.gpuLiveMs : SYSTEM_CADENCE.gpuMs)) jobs.push(this.readGpu(now))
+    // Not waited for: it samples over half a second, longer than a reading waits.
+    const powerEvery = this.gpuPowerMisses >= POWER_TRIES ? TEMP_RETRY_MS : SYSTEM_CADENCE.gpuPowerMs
+    if (heavy && this.panelOpen && this.appleSilicon && !this.gpuPowerRunning && due(this.gpuPowerTriedAt, now, powerEvery)) void this.readGpuPower(now)
     const tempEvery = this.tempFailures >= TEMP_TRIES ? TEMP_RETRY_MS : SYSTEM_CADENCE.tempMs
     if (heavy && this.smcKeys && due(this.tempTriedAt, now, tempEvery)) jobs.push(this.readTemp(now, this.smcKeys))
     if (due(this.batteryTriedAt, now, SYSTEM_CADENCE.batteryMs)) jobs.push(this.readBattery(now))
@@ -897,8 +1072,21 @@ export class MacSystemReader {
 
   private async readGpu(now: number): Promise<void> {
     this.gpuTriedAt = now
-    const percent = parseGpu(await this.run(IOREG_PATH, ['-r', '-d', '1', '-w', '0', '-c', 'IOAccelerator'], IOREG_MAX_BYTES))
-    if (percent !== null) this.gpu = { value: percent, at: this.mono() }
+    const gpu = parseGpu(await this.run(IOREG_PATH, ['-r', '-d', '1', '-w', '0', '-c', 'IOAccelerator'], IOREG_MAX_BYTES))
+    if (!gpu) return
+    const { percent, ...detail } = gpu
+    const at = this.mono()
+    this.gpu = { value: percent, at }
+    this.gpuDetail = { value: detail, at }
+  }
+
+  private async readGpuPower(now: number): Promise<void> {
+    this.gpuPowerTriedAt = now
+    this.gpuPowerRunning = true
+    const reading = parseGpuPower(await this.run(OSASCRIPT_PATH, ['-l', 'JavaScript', '-e', MAC_GPU_POWER_SCRIPT]))
+    this.gpuPowerRunning = false
+    this.gpuPowerMisses = reading ? 0 : this.gpuPowerMisses + 1
+    if (reading) this.gpuPower = { value: reading, at: this.mono() }
   }
 
   private async readBattery(now: number): Promise<void> {

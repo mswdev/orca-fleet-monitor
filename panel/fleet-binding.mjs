@@ -951,6 +951,16 @@ export function chartRule(metric, model, thresholds) {
   return ruleOf(thresholds.memory)
 }
 
+/** The GPU's figures beyond how busy it is (a Mac's own), each only where there is one. */
+function gpuDetailOf(gpu) {
+  const out = {}
+  if (typeof gpu.model === 'string' && gpu.model) out.model = plainText(gpu.model).slice(0, 64)
+  if (finite(gpu.cores) && gpu.cores > 0) out.cores = Math.round(gpu.cores)
+  for (const key of ['rendererPct', 'tilerPct']) if (finite(gpu[key])) out[key] = Math.min(100, Math.max(0, gpu[key]))
+  for (const key of ['memoryBytes', 'powerW', 'clockMHz']) if (finite(gpu[key]) && gpu[key] >= 0) out[key] = gpu[key]
+  return out
+}
+
 /**
  * A machine's network, disk, GPU, battery and temperatures, as the panel shows them; each null
  * where the machine reports none (one not running Fleet Monitor, or a version older than the part)
@@ -995,7 +1005,7 @@ function systemOf(m, history, now) {
           volumes: volumesOf(disk.volumes)
         }
       : null,
-    gpu: gpu ? { pct: Math.min(100, Math.max(0, gpu.percent)), ageSec: ageSecOf(gpu.ageMs), ...seriesOf(history, 'gpu', now) } : null,
+    gpu: gpu ? { pct: Math.min(100, Math.max(0, gpu.percent)), ...gpuDetailOf(gpu), ageSec: ageSecOf(gpu.ageMs), ...seriesOf(history, 'gpu', now) } : null,
     battery: bat
       ? {
           present: bat.present,

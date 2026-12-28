@@ -663,6 +663,37 @@ function cpuSection(m, now) {
   )
 }
 
+/** The GPU on Overview: how busy it is over the last 30 minutes, then whatever else the machine
+ *  says about it. A figure it does not report has no row. Utilisation is not judged, so the chart
+ *  has no bands. */
+function gpuSection(m, now, fahrenheit) {
+  const gpu = m.gpu
+  const sub = [gpu.model, gpu.cores ? t('view.cores', { count: gpu.cores }) : ''].filter(Boolean).join(' · ')
+  const model = { pct: gpu.pct, trend: gpu.trend, stats: gpu.stats, rule: null }
+  const percentRow = (key, value) => (value === undefined ? null : { k: t(key), v: `${pct(value)}%` })
+  const temp = m.temp && (m.temp.gpuC !== null || m.temp.gpuOff) ? m.temp : null
+  const rows = [
+    percentRow('view.gpu.renderer', gpu.rendererPct),
+    percentRow('view.gpu.tiler', gpu.tilerPct),
+    // Apple silicon's GPU has no memory of its own: what it uses is part of the machine's RAM.
+    gpu.memoryBytes === undefined ? null : { k: t('view.gpu.memory'), v: size(gpu.memoryBytes), note: /^Apple /.test(gpu.model ?? '') ? t('view.gpu.memoryShared') : '' },
+    gpu.powerW === undefined ? null : { k: t('view.gpu.power'), v: `${rate(gpu.powerW)} W` },
+    // With power read and no clock, the GPU was off for the whole sample: the row stays put.
+    gpu.clockMHz === undefined && gpu.powerW === undefined
+      ? null
+      : { k: t('view.gpu.clock'), v: gpu.clockMHz === undefined ? '–' : `${Math.round(gpu.clockMHz)} MHz`, note: gpu.clockMHz === undefined ? t('view.temp.idle') : '' },
+    temp ? { k: t('view.temp.gpu'), v: temperature(temp.gpuC, fahrenheit), note: temp.gpuOff ? t('view.temp.idle') : '' } : null
+  ].filter(Boolean)
+  return h(
+    'section',
+    { class: 'fm-section', data: { tone: 'ok' }, 'aria-label': 'GPU', 'data-key': 'gpu' },
+    h('div', { class: 'fm-section-head' }, h('h2', {}, 'GPU'), sub ? h('span', { class: 'fm-sub' }, sub) : null),
+    h('div', { class: 'fm-reading' }, big(gpu.pct, true), h('span', { class: 'fm-sub' }, statsText(gpu.stats))),
+    chart(model, 'GPU', chartLabel('GPU', gpu.pct, gpu.stats), now, 'chart:gpu'),
+    rows.length > 0 ? h('dl', { class: 'fm-facts fm-mem-facts', 'data-key': 'gpu-facts' }, rows.map(factRow)) : null
+  )
+}
+
 /** Page rates as a person reads them: "12", "0.4", "<0.1". */
 function rate(value) {
   if (value === null || value === undefined) return '–'
@@ -921,7 +952,8 @@ function systemFacts(m, fahrenheit) {
     const full = m.load.five !== null && m.load.fifteen !== null
     facts.push({ k: t('view.fact.load'), v: loads(m.load), note: full ? t('view.fact.loadFull') : t('view.fact.loadOne') })
   }
-  facts.push(...tempFacts(m, fahrenheit))
+  // The GPU's temperature is in its own section where there is one.
+  facts.push(...tempFacts(m.gpu && m.temp ? { ...m, temp: { ...m.temp, gpuC: null, gpuOff: false } } : m, fahrenheit))
   if (m.uptimeSec !== null) facts.push({ k: t('view.fact.uptime'), v: duration(m.uptimeSec) })
   if (m.orca) facts.push({ k: t('view.fact.orcaItself'), v: t('view.fact.orcaUse', { cpu: share(m.orca.cpuPct), mem: size(m.orca.memBytes) }) })
   const orca = m.orcaVersion
@@ -1022,7 +1054,9 @@ function detail(m, ui, now, act, list, fahrenheit) {
   } else {
     if (m.lost) sections.push(lostSection(m, now))
     if (warning) sections.push(warning)
-    sections.push(cpuSection(m, now), memorySection(m, now, act?.suggest ?? null))
+    sections.push(cpuSection(m, now))
+    if (m.gpu) sections.push(gpuSection(m, now, fahrenheit))
+    sections.push(memorySection(m, now, act?.suggest ?? null))
     if (m.workspaces.length > 0) sections.push(workspacesSection(m))
     if (m.install) sections.push(installRow(m, ui))
     const facts = systemFacts(m, fahrenheit)

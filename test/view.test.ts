@@ -245,6 +245,16 @@ describe('a machine', () => {
     assert.equal($(v.root, '[data-key="cpu"] .fm-big')?.textContent, '40%', 'the reading itself is still shown')
   })
 
+  test('GPU: its own section with the figures the machine gives, and its temperature moves there', () => {
+    const gpu = { percent: 42, model: 'Apple M4 Pro', cores: 16, rendererPct: 40, tilerPct: 4, memoryBytes: 2 ** 31, powerW: 6.25 }
+    const system = { net: null, disk: null, gpu, battery: null, temp: { cpuC: 62, gpuC: 55 } } as MachineView['system']
+    const v = mount(viewOf([local(), machine({ system })]))
+    $(v.root, '[data-action="open"][data-id="env-a"]')!.click()
+    const text = v.root.textContent
+    for (const part of ['Apple M4 Pro', '16 cores', 'Renderer', '40%', 'Tiler', 'GPU memory', '2 GB', 'shared with RAM', '6.3 W', 'Clock', 'idle']) assert.ok(text.includes(part), part)
+    assert.equal(text.split('GPU temperature').length, 2, 'once')
+  })
+
   test('System: CPU and GPU temperature rows in °C, or °F with the setting; a thermal zone says what it is', () => {
     const system = (temp: unknown) => ({ net: null, disk: null, gpu: null, battery: null, temp }) as MachineView['system']
     const rows = (temp: unknown, over: Partial<FleetReadyView> = {}) => {

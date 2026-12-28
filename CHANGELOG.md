@@ -2,6 +2,15 @@
 
 Each release's notes. Releases before 1.4.0 have theirs on the [releases page](https://github.com/mswdev/orca-fleet-monitor/releases).
 
+## Unreleased
+
+A GPU section on a machine's Overview.
+
+- It shows how busy the GPU is over the last 30 minutes. On a Mac it adds the GPU's model and core count, renderer and tiler load, memory in use and temperature.
+- On Apple silicon it also shows power and clock, read from IOReport without administrator rights. IOReport is not a public API: if a macOS update stops it answering, the two rows are left out.
+- While a panel is open, a Mac's GPU is read every 5 seconds instead of every 30.
+- A paired machine's GPU section has utilisation and temperature only.
+
 ## 1.6.1
 
 Fleet Monitor in every language Orca comes in.

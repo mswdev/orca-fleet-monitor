@@ -99,7 +99,18 @@ export type DiskReading = {
  *  Windows: its busiest engine, from the "GPU Engine" counters, as Task Manager shows one figure. */
 export type GpuReading = {
   percent: number
-  /** How old it is, in ms; it is read about every 30 s. */
+  /** A Mac's `ioreg` also names the GPU and gives its core count, how busy its renderer and tiler
+   *  are, and the memory it has in use (on Apple silicon, part of the machine's RAM). */
+  model?: string
+  cores?: number
+  rendererPct?: number
+  tilerPct?: number
+  memoryBytes?: number
+  /** Apple silicon only, from IOReport while a panel is open: the power drawn and the clock while
+   *  the GPU is running (absent when it was off for the whole sample). */
+  powerW?: number
+  clockMHz?: number
+  /** How old `percent` is, in ms; it is read about every 30 s, or 5 s on a Mac with a panel open. */
   ageMs?: number
 }
 

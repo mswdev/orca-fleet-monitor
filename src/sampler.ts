@@ -25,7 +25,7 @@ export type MemoryReader = { read(): Promise<MacMemory | null> }
 /** Reads network, disk, GPU, battery and temperatures: src/mac-system.ts's MacSystemReader,
  *  src/linux-system.ts's LinuxSystemReader or src/win-system.ts's WindowsSystemReader. `refresh`
  *  runs what is due, `snapshot` gives what is known now with its ages. */
-export type SystemReader = { refresh(): Promise<void>; snapshot(): MacSystem | null }
+export type SystemReader = { refresh(): Promise<void>; snapshot(): MacSystem | null; setPanelOpen?(open: boolean): void }
 
 export type CpuTimes = { user: number; nice: number; sys: number; idle: number; irq: number }
 export type CpuInfo = { model: string; times: CpuTimes }
@@ -156,6 +156,11 @@ export class LocalSampler {
     this.cancel = timers.clearTimeout ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>))
     this.previous = this.readCpus()
     this.previousAt = this.mono()
+  }
+
+  /** Whether a panel is open here, for the system reader to read some things more often. */
+  setPanelOpen(open: boolean): void {
+    this.system?.setPanelOpen?.(open)
   }
 
   latest(): LocalSample | null {

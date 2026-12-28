@@ -251,7 +251,18 @@ export type DiskModel = {
 /** One local volume: its name as the machine shows it ("Macintosh HD", "/home", "Data (D:)"). */
 export type VolumeModel = { name: string; totalBytes: number; usedBytes: number; usedPct: number; main: boolean }
 export const MAX_VOLUMES: number
-export type GpuModel = { pct: number; ageSec: number | null } & Series
+/** The figures beyond `pct` are a Mac's own; each is there only where the machine gives it. */
+export type GpuModel = {
+  pct: number
+  ageSec: number | null
+  model?: string
+  cores?: number
+  rendererPct?: number
+  tilerPct?: number
+  memoryBytes?: number
+  powerW?: number
+  clockMHz?: number
+} & Series
 /** Whole °C. `cpuZone`: the CPU figure is an ACPI thermal zone (Windows). `gpuOff`: the GPU has
  *  sensors but is at rest with them off, so it has no figure. */
 export type TempModel = { cpuC: number | null; gpuC: number | null; cpuZone: boolean; gpuOff: boolean; ageSec: number | null }

@@ -1,7 +1,7 @@
 // A Mac's network, disk, GPU and battery (src/mac-system.ts), with invented command output.
 import { assert, describe, test } from 'orca/testing'
 import type { ExecFile, ExecResult } from '../src/mac-memory.ts'
-import {
+import { MAC_GPU_POWER_SCRIPT, POWER_TRIES, parseGpuPower,
   diskSpaceOf,
   isInterfaceName,
   MAC_TEMP_SCRIPT,
@@ -80,8 +80,8 @@ describe('parsers', () => {
   })
 
   test('ioreg GPU: the busiest one, 0 to 100 only', () => {
-    assert.equal(parseGpu(gpus(12)), 12)
-    assert.equal(parseGpu(gpus(4, 37)), 37)
+    assert.equal(parseGpu(gpus(12))?.percent, 12)
+    assert.equal(parseGpu(gpus(4, 37))?.percent, 37)
     assert.equal(parseGpu(gpus(250)), null)
     assert.equal(parseGpu('+-o IntelAccelerator <class IntelAccelerator, id 0x2>\n      "PerformanceStatistics" = {"GPU Core Utilization"=5}'), null)
     assert.equal(parseGpu(''), null)
@@ -389,5 +389,76 @@ describe('temperatures (the SMC)', () => {
     mac.state.t += SYSTEM_CADENCE.tempMs
     await mac.reader.refresh()
     assert.equal(mac.runs.length, TEMP_TRIES + 3, 'back on its cadence')
+  })
+})
+
+/** One accelerator as `ioreg` prints it on an M4 Pro, cut to the properties that are read. */
+const APPLE_GPU = `+-o AGXAcceleratorG16X  <class AGXAcceleratorG16X, id 0x1000003c5, registered, matched, active>
+    {
+      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=36847992832,"Tiler Utilization %"=4,"Renderer Utilization %"=13,"Device Utilization %"=15,"In use system memory"=34072166400}
+      "model" = "Apple M4 Pro"
+      "gpu-core-count" = 16
+    }
+`
+
+describe('the GPU in detail', () => {
+  const full = { percent: 15, model: 'Apple M4 Pro', cores: 16, rendererPct: 13, tilerPct: 4, memoryBytes: 34_072_166_400 }
+
+  test('ioreg: model, cores, renderer, tiler and memory in use, of the busiest GPU', () => {
+    assert.deepEqual(parseGpu(APPLE_GPU), full)
+    const idle = APPLE_GPU.replace('"Device Utilization %"=15', '"Device Utilization %"=2').replace('Apple M4 Pro', 'Other')
+    assert.deepEqual(parseGpu(idle + APPLE_GPU), full)
+    assert.deepEqual(parseGpu(APPLE_GPU + idle), full)
+  })
+
+  test('the power script answer is bounded', () => {
+    assert.deepEqual(parseGpuPower('{"w":1.25,"mhz":870.4}'), { powerW: 1.25, clockMHz: 870 })
+    assert.deepEqual(parseGpuPower('{"w":0}'), { powerW: 0, clockMHz: null })
+    for (const bad of ['{}', '{"w":-1}', '{"mhz":99999}', 'null', 'nonsense', null]) assert.equal(parseGpuPower(bad), null)
+  })
+
+  function reader(cpuModel: string, answer: () => string) {
+    const state = { t: 0, asked: 0, ioreg: 0 }
+    const exec: ExecFile = async (file, args) => {
+      if (file.endsWith('ioreg') && args.includes('IOAccelerator')) return (state.ioreg++, { error: null, stdout: APPLE_GPU })
+      if (file.endsWith('osascript') && args.includes(MAC_GPU_POWER_SCRIPT)) return (state.asked++, { error: null, stdout: answer() })
+      return { error: null, stdout: '' }
+    }
+    const r = new MacSystemReader({ exec, mono: () => state.t, platform: 'darwin', cpuModel, statfs: () => ({ bsize: 1, blocks: 2, bavail: 1 }), volumeName: () => null })
+    const step = async (t: number) => {
+      state.t = t
+      await r.refresh()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    return { r, state, step }
+  }
+
+  test('with no panel open: read every 30 s, and power is never asked for', async () => {
+    const m = reader('Apple M4 Pro', () => '{"w":1,"mhz":500}')
+    for (let t = 0; t <= 30_000; t += 5_000) await m.step(t)
+    assert.equal(m.state.ioreg, 2)
+    assert.equal(m.state.asked, 0)
+    assert.deepEqual(m.r.snapshot()!.gpu, full)
+  })
+
+  test('with a panel open: every reading, with power and clock about every 10 s', async () => {
+    const m = reader('Apple M4 Pro', () => '{"w":1.5,"mhz":500}')
+    m.r.setPanelOpen(true)
+    for (let t = 0; t <= 15_000; t += 5_000) await m.step(t)
+    assert.equal(m.state.ioreg, 4)
+    assert.equal(m.state.asked, 2)
+    assert.deepEqual(m.r.snapshot()!.gpu, { ...full, powerW: 1.5, clockMHz: 500 })
+  })
+
+  test('power that is never answered is asked for less often; other chips are never asked', async () => {
+    const m = reader('Apple M4 Pro', () => '{}')
+    m.r.setPanelOpen(true)
+    for (let t = 0; t <= 120_000; t += 10_000) await m.step(t)
+    assert.equal(m.state.asked, POWER_TRIES)
+    assert.deepEqual(m.r.snapshot()!.gpu, full)
+    const intel = reader('Intel(R) Core(TM) i9', () => '{"w":1}')
+    intel.r.setPanelOpen(true)
+    await intel.step(0)
+    assert.equal(intel.state.asked, 0)
   })
 })

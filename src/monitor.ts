@@ -47,7 +47,7 @@ export type MonitorDeps = {
   clearTimeout: (handle: unknown) => void
   /** `prepare`, when there is one, reads what a sample needs that takes a child process (a Mac's
    *  memory) and is awaited before each `sample()`. */
-  sampler: { sample(): LocalSample; latest(): LocalSample | null; prepare?(): Promise<void> }
+  sampler: { sample(): LocalSample; latest(): LocalSample | null; prepare?(): Promise<void>; setPanelOpen?(open: boolean): void }
   resolveCli: (override: string | null) => CliResolution
   createRunner: (cliPath: () => string | null) => { run: CommandRunner; stop(): void }
   localName: () => string
@@ -420,6 +420,7 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
     activePoller.onLocalSample()
   }
   const sampleNow = (): void | Promise<void> => {
+    deps.sampler.setPanelOpen?.(activePoller.mode() === 'fast')
     const prepare = deps.sampler.prepare
     if (!prepare) {
       takeSample()
