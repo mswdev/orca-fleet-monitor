@@ -28,8 +28,8 @@ import { ROOT, startPreviewServer } from '../preview-server.mjs'
 
 const STILL_SCENES = ['hero', 'gpus', 'ssh']
 const THEMES = ['light', 'dark']
-/** The animation, first on the page: a sidebar-sized panel, sharp at the size README.md shows it. */
-const DEMO = { width: 380, height: 676, scale: 2, motion: true }
+/** The animation: a sidebar-sized panel, at one and a half device pixels a pixel to keep the file small. */
+const DEMO = { width: 380, height: 676, scale: 1.5, motion: true }
 /** What the README's images should stay under. Larger is reported, not refused. */
 const SIZE_NOTE = { '.png': 500 * 1024, '.gif': 3 * 1024 * 1024 }
 

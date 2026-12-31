@@ -29,9 +29,9 @@ Live CPU, memory, disk and GPU readings for this computer and every paired Orca 
 </p>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="media/readme/demo-dark.gif">
-  <source media="(prefers-color-scheme: light)" srcset="media/readme/demo-light.gif">
-  <img src="media/readme/demo-dark.gif" width="400" alt="A click opens a machine, Memory is folded, Disks is dragged to the top, Activity shows network, disks and processes, and Back returns to the overview.">
+  <source media="(prefers-color-scheme: dark)" srcset="media/readme/hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="media/readme/hero-light.png">
+  <img src="media/readme/hero-dark.png" width="830" alt="Five sample machines with health, CPU, memory and disk space, beside the page of one that is critical because a disk is nearly full.">
 </picture>
 
 <p><sub>Every image on this page is the real panel with invented sample data.</sub></p>
@@ -63,9 +63,9 @@ To add a machine, pair it in Orca under **Settings → Remote Orca servers → A
 ## What it shows
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="media/readme/hero-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="media/readme/hero-light.png">
-  <img src="media/readme/hero-dark.png" width="830" alt="Five sample machines with health, CPU, memory and disk space, beside the page of one that is critical because a disk is nearly full.">
+  <source media="(prefers-color-scheme: dark)" srcset="media/readme/demo-dark.gif">
+  <source media="(prefers-color-scheme: light)" srcset="media/readme/demo-light.gif">
+  <img src="media/readme/demo-dark.gif" align="right" width="300" alt="A click opens a machine, Memory is folded, Disks is dragged to the top, Activity shows network, disks and processes, and Back returns to the overview.">
 </picture>
 
 The panel opens on one card per machine, with its health, CPU, memory and the disk that most needs attention. Click a card for that machine's page.
