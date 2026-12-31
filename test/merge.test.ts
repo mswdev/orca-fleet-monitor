@@ -32,6 +32,8 @@ describe('local machine', () => {
     assert.equal(m.memory?.reliable, true)
     assert.deepEqual(m.load, { one: 1.5, five: 1.25, fifteen: 1 })
     assert.equal(m.host.cpuModel, 'Example CPU 8-Core')
+    const unnamed = mergeMachine(base({ id: 'local', kind: 'local', local: localSample({ cpuModel: 'unknown' }), diag }))
+    assert.equal(unnamed.host.cpuModel, null, 'what Node says of a CPU without a name')
     assert.equal(m.workspaces.byCpu[0]?.name, 'feature-alpha')
     assert.equal(m.orca?.memory, 780_000_000)
   })

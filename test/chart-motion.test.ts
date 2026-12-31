@@ -402,6 +402,7 @@ describe('bands and colours follow what health judges', () => {
     // The highest reading is the one before the newest: 91.7, ten seconds before the window's end.
     assert.equal(peak.textContent, 'peak 92')
     assert.equal(peak.style.getPropertyValue('left'), '99.44%')
+    assert.equal($(v.root, '[data-key="chart:cpu"] .fm-peak-label')!.style.getPropertyValue('transform'), 'translateX(-99.44%)', 'at an end of the plot, its figure stays inside')
   })
 })
 

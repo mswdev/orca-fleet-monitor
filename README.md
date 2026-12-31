@@ -29,9 +29,9 @@ Live CPU, memory, disk and GPU readings for this computer and every paired Orca 
 </p>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="media/readme/hero-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="media/readme/hero-light.png">
-  <img src="media/readme/hero-dark.png" width="830" alt="Five sample machines with health, CPU, memory and disk space, beside the page of one that is critical because a disk is nearly full.">
+  <source media="(prefers-color-scheme: dark)" srcset="media/readme/demo-dark.gif">
+  <source media="(prefers-color-scheme: light)" srcset="media/readme/demo-light.gif">
+  <img src="media/readme/demo-dark.gif" width="400" alt="A click opens a machine, Memory is folded, Disks is dragged to the top, Activity shows network, disks and processes, and Back returns to the overview.">
 </picture>
 
 <p><sub>Every image on this page is the real panel with invented sample data.</sub></p>
@@ -63,9 +63,9 @@ To add a machine, pair it in Orca under **Settings → Remote Orca servers → A
 ## What it shows
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="media/readme/demo-dark.gif">
-  <source media="(prefers-color-scheme: light)" srcset="media/readme/demo-light.gif">
-  <img src="media/readme/demo-dark.gif" align="right" width="300" alt="A click opens a machine, Memory is folded, Disks is dragged to the top, Activity shows network, disks and processes, and Back returns to the overview.">
+  <source media="(prefers-color-scheme: dark)" srcset="media/readme/hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="media/readme/hero-light.png">
+  <img src="media/readme/hero-dark.png" width="830" alt="Five sample machines with health, CPU, memory and disk space, beside the page of one that is critical because a disk is nearly full.">
 </picture>
 
 The panel opens on one card per machine, with its health, CPU, memory and the disk that most needs attention. Click a card for that machine's page.
@@ -230,32 +230,16 @@ Everything another machine sends is treated as untrusted: it is cut to a fixed l
 ## Limits
 
 - Fleet Monitor needs the Orca desktop app, version 1.4.248 or later. It is not made for Orca in a web browser.
-- It is built and tested on macOS. Linux and Windows are tested automatically with every change and have been checked on fewer real machines. SSH has been tested with Linux containers, and not yet with a real server, Mac or Windows machine at the other end.
+- It is built and tested on macOS. Linux and Windows are tested automatically with every change and have been checked on fewer real machines. SSH has been tested with Orca's headless server in Linux containers and with a Mac, and not yet with a Windows machine at the other end.
 - Some readings are a Mac's only: swap, the system's pressure level, P-cores and E-cores apart, and energy impact.
 - Windows gives a CPU's temperature only to administrators, so it shows the hottest thermal zone instead, which may be the motherboard's.
 - On a Mac and on Linux, a process's CPU is a share of one core. On Windows it is a share of the whole computer, as in Task Manager.
 - History is kept in memory and starts again when Orca or the plugin restarts.
 - Update Fleet Monitor on both machines to get the newest readings. Disks need 1.4, temperatures 1.5 and separate GPUs 1.7.
 
-## Development
+## Contributing
 
-```sh
-npm install              # type-checking only; there are no runtime dependencies
-npm run typecheck
-orca plugin test .
-orca plugin validate .
-npm run preview          # the panel with sample data, at http://127.0.0.1:4173/tools/preview/
-```
-
-There is no build step: Orca runs the TypeScript as it is. Use `npm run typecheck` and not `npx tsc`, because Orca refuses the symlinks that npm would make for it.
-
-- `src/` is the worker, with one set of readers for each system. `src/ssh.ts` sends those same readers to a machine read over SSH.
-- `panel/` is plain HTML, CSS and JavaScript.
-- `test/` has the tests, with synthetic data only.
-- `tools/smoke-system.ts` runs the real readers on this computer and prints what they find. CI runs it on macOS, Linux and Windows.
-- `tools/preview/shoot-readme.mjs` and `tools/shoot-preview.mjs` retake the images here and in the listing. They need Chrome, and `ffmpeg` for the animation.
-
-To add a language, copy `panel/locales/en.mjs`, translate it, and add it to `panel/locales/index.mjs` and to the `language` setting in `orca-plugin.json`. Check it with `node tools/check-locale.mjs panel/locales/<id>.mjs`. In Claude Code, the `fleet-translator` agent can write it for you.
+Bug reports, ideas and translations are welcome. [Open an issue](https://github.com/mswdev/orca-fleet-monitor/issues), or read [CONTRIBUTING.md](CONTRIBUTING.md) before you write code.
 
 ## Licence
 

@@ -279,6 +279,8 @@ export function createCharts({ frame = null, clock = () => Date.now(), motion = 
       show(st.nodes.peak, on)
       if (on) {
         place(st.nodes.peak, x, yOf(peak.v, height, pad), st.box)
+        // Its figure is above it, and to the inner side of it the nearer it is to an end of the plot.
+        st.nodes.peakLabel.style.setProperty('transform', `translateX(-${pctOf(x, w)})`)
         // The peak may be the newest reading itself: then it is judged unrounded, as the end is.
         const newest = st.target?.main?.points.find((q) => q.newest === true || q.key === 'live')
         const level = levelOf(newest && newest.t === peak.t ? exactOf(st, { ...newest, v: peak.v }) : peak.v, rule)

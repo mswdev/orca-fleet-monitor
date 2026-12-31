@@ -223,7 +223,8 @@ export function mergeMachine(input: MergeInput): MachineState {
       hostname: known?.hostname || null,
       platform: known?.platform || (input.kind === 'local' ? input.platform || null : null),
       arch: known?.arch || null,
-      cpuModel: known?.cpuModel || null,
+      // Node's word where the system gives the CPU no name, as Linux on ARM does.
+      cpuModel: known?.cpuModel === 'unknown' ? null : known?.cpuModel || null,
       cores: known?.cores ?? diag?.host.cores ?? null,
       uptimeSec: local ? local.uptimeSec : fresh ? fresh.uptimeSec : null
     },

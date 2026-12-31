@@ -1042,7 +1042,6 @@ html {
   bottom: 100%;
   left: 50%;
   margin-bottom: 3px;
-  transform: translateX(-50%);
   white-space: nowrap;
   font-family: var(--fm-mono);
   font-size: 9px;
