@@ -61,7 +61,7 @@ function syncAttributes(from, to) {
 
 /** Puts `node` before `at` in `parent`. A node already there is moved with `moveBefore` where the
  *  browser has it, which keeps focus inside the node; `insertBefore` would drop it. */
-function place(parent, node, at) {
+export function place(parent, node, at) {
   if (node.parentNode === parent && typeof parent.moveBefore === 'function' && parent.isConnected) {
     try {
       parent.moveBefore(node, at)

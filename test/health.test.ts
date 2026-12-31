@@ -194,7 +194,7 @@ describe('memory on a machine that reports RAM in use (a Mac with Fleet Monitor 
   test('a reading in words, as alerts and "stopped answering" give it', () => {
     assert.equal(memorySummary(mac({ used: 15.8 * GIB, pressure: 'critical', availablePercent: 4, swapUsed: 9.1 * GIB, swapTotal: 10 * GIB })), 'memory pressure critical, 15.8 of 16 GB used, swap 9.1 GB')
     assert.equal(memorySummary(mac()), 'memory pressure 45%, 12.5 of 16 GB used, swap 1 GB')
-    assert.equal(memorySummary({ percent: 72, reliable: true, kind: 'pressure', total: 32 * GIB }), 'memory pressure 72% of 32 GB')
+    assert.equal(memorySummary({ percent: 72, reliable: true, kind: 'pressure', total: 32 * GIB }), 'memory pressure 72%, 32 GB of RAM')
     assert.equal(memorySummary({ percent: 99, reliable: false, kind: 'unavailable' }), 'memory unknown')
   })
 

@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=1280" />
     <title>Fleet Monitor listing screenshot</title>
-    <!-- A 1280×800 listing screenshot: a short caption beside two real panels fed with the invented
-         sample fleet. ?theme=light|dark  ?scene=fleet (overview and a detail) | basic (a basic
-         machine with its install row open, and an offline one) | activity (this computer's and a
-         paired Mac's Activity tab). The panels are the 1.2 frame (activity-frame.html). -->
+    <!-- A 1280×800 listing screenshot: a short caption beside real panels fed with the invented
+         sample fleet (activity-frame.html). ?theme=light|dark  ?scene=fleet (overview and a detail) |
+         basic (a basic machine with both ways to full readings open, and an offline one) | activity
+         (this computer's and a paired Mac's Activity tab) | gpus (one wide panel: four GPUs). -->
     <style>
       html, body { margin: 0; }
       body {
@@ -27,8 +27,13 @@
       p { margin: 0 0 14px; font-size: 17px; line-height: 1.5; color: #4d515c; }
       body.dark p { color: #a0a3ad; }
       .panels { display: flex; gap: 24px; align-items: flex-start; height: 800px; padding-top: 48px; box-sizing: border-box; }
-      iframe { display: block; width: 360px; height: 704px; border: 0; border-radius: 12px; box-shadow: 0 10px 40px rgb(0 0 0 / 0.16); }
-      body.dark iframe { box-shadow: 0 10px 40px rgb(0 0 0 / 0.6), 0 0 0 1px #2f3038; }
+      .window { position: relative; flex: none; width: 360px; overflow: hidden; border-radius: 12px; box-shadow: 0 10px 40px rgb(0 0 0 / 0.16); }
+      body.dark .window { box-shadow: 0 10px 40px rgb(0 0 0 / 0.6), 0 0 0 1px #2f3038; }
+      .window:only-child { width: 700px; }
+      iframe { display: block; width: 100%; height: 704px; border: 0; }
+      /* A panel that goes on below its window fades out at the foot. */
+      .window::after { content: ''; position: absolute; inset: auto 0 0 0; height: 44px; background: linear-gradient(to bottom, rgb(246 246 247 / 0), #f6f6f7 68%); }
+      body.dark .window::after { background: linear-gradient(to bottom, rgb(19 19 22 / 0), #131316 68%); }
     </style>
   </head>
   <body>
@@ -37,42 +42,49 @@
       <p id="line1"></p>
       <p id="line2"></p>
     </div>
-    <div class="panels">
-      <iframe id="a" title="First panel"></iframe>
-      <iframe id="b" title="Second panel"></iframe>
-    </div>
+    <div class="panels" id="panels"></div>
     <script type="module">
       const params = new URLSearchParams(location.search)
       const theme = params.get('theme') === 'dark' ? 'dark' : 'light'
-      const scene = ['basic', 'activity'].includes(params.get('scene')) ? params.get('scene') : 'fleet'
+      const scene = ['basic', 'activity', 'gpus'].includes(params.get('scene')) ? params.get('scene') : 'fleet'
       document.body.classList.toggle('dark', theme === 'dark')
       const text = {
         fleet: [
           'Fleet Monitor',
-          'Live CPU, memory and the busiest workspaces for this computer and every paired Orca server, in one sidebar panel.',
-          'Each machine’s detail has 30-minute charts, per-core load with P-cores and E-cores, and why its health is what it is.'
+          'Live CPU, memory and disk space for this computer and every paired Orca server, in one sidebar panel.',
+          'Each machine’s page has 30-minute charts, the load on each core, every disk and GPU, the busiest workspaces, and why its health is what it is.'
         ],
         basic: [
           'Nothing to install first',
           'Any paired Orca server shows up at once, read through Orca itself: memory, load and the busiest workspaces.',
-          'Install Fleet Monitor there too for measured CPU, per-core load and, on a Mac, real RAM usage, swap, memory pressure, activity and processes. The panel gives you the command.'
+          'For full readings, install Fleet Monitor there too, or connect over SSH if the machine cannot run plugins. The panel has both.'
         ],
         activity: [
           'Activity, one tab away',
-          'Network, disk, GPU and battery for this Mac and every paired Mac running Fleet Monitor, each with its last 30 minutes.',
-          'Every process on this computer, and the busiest on each paired Mac, to search and sort by CPU, memory or energy impact.'
+          'Network, battery and every disk by name, for this computer and every paired one with full readings.',
+          'Every process on this computer, and the busiest on each paired one, to search and sort.'
+        ],
+        gpus: [
+          'Every GPU, on its own',
+          'Load over the last 30 minutes, memory, temperature and power for each GPU, where the machine reports them.',
+          'Drag sections into the order you want, and fold the ones you do not need.'
         ]
       }[scene]
       document.getElementById('title').textContent = text[0]
       document.getElementById('line1').textContent = text[1]
       document.getElementById('line2').textContent = text[2]
-      const frames = {
-        basic: [`activity-frame.html?machine=ci&install=open&theme=${theme}`, `activity-frame.html?machine=air&theme=${theme}`],
-        activity: [`activity-frame.html?state=activity&theme=${theme}`, `activity-frame.html?state=activity-remote&theme=${theme}`],
-        fleet: [`activity-frame.html?theme=${theme}`, `activity-frame.html?machine=studio&theme=${theme}`]
+      const states = {
+        fleet: ['cards-disks', 'overview-disk-several'],
+        basic: ['overview-basic-open', 'overview-offline'],
+        activity: ['activity', 'activity-disk-several'],
+        gpus: ['overview-gpus-first']
       }[scene]
-      document.getElementById('a').src = frames[0]
-      document.getElementById('b').src = frames[1]
+      for (const state of states) {
+        const panel = document.createElement('div')
+        panel.className = 'window'
+        panel.append(Object.assign(document.createElement('iframe'), { title: 'Fleet Monitor panel', src: `activity-frame.html?state=${state}&theme=${theme}` }))
+        document.getElementById('panels').append(panel)
+      }
     </script>
   </body>
 </html>

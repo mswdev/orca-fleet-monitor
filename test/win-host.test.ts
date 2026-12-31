@@ -35,8 +35,11 @@ describe('the script', () => {
 
   test('every command is there, and the counters by their English names', () => {
     for (const command of HOST_COMMANDS) assert.ok(HOST_SCRIPT.includes(`'${command}' { $r = `), command)
-    for (const name of ['PhysicalDisk', 'Disk Read Bytes/sec', 'Disk Write Bytes/sec', 'GPU Engine', 'utilization percentage', 'Process', 'id process', 'creating process id', '% processor time', 'working set - private', 'elapsed time']) {
+    for (const name of ['PhysicalDisk', 'Disk Read Bytes/sec', 'Disk Write Bytes/sec', 'GPU Engine', 'utilization percentage', 'GPU Adapter Memory', 'dedicated usage', 'Process', 'id process', 'creating process id', '% processor time', 'working set - private', 'elapsed time']) {
       assert.ok(HOST_SCRIPT.includes(`'${name}'`), name)
+    }
+    for (const name of ['SOFTWARE\\Microsoft\\DirectX', 'AdapterLuid', 'Description', 'VendorId', 'DedicatedVideoMemory']) {
+      assert.ok(HOST_SCRIPT.includes(`'${name}'`), `${name}, where the registry keeps each adapter`)
     }
     assert.ok(HOST_SCRIPT.includes('[Console]::In.ReadLine()'))
     // Compiling C# from a hidden PowerShell (Add-Type -TypeDefinition, which runs csc.exe) or

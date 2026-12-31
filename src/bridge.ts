@@ -149,6 +149,10 @@ export type BridgeDeps = {
   fahrenheit?: () => boolean
   /** Whether the overview shows its "Star on GitHub" link; shown when not given. */
   starLink?: () => boolean
+  /** Whether the machine cards have a GPU line; not when not given. */
+  gpuOnCards?: () => boolean
+  /** Whether disks are shown and judged; not when not given. */
+  diskSpace?: () => boolean
   /** This worker run's id, so a panel can tell a restart (seq starting over) from old posts. */
   run?: string
   setTimeout: (fn: () => void, ms: number) => unknown
@@ -190,6 +194,8 @@ export class PanelBridge {
       thresholds: plainJson(this.thresholds()) as unknown as FleetThresholds,
       fahrenheit: this.deps.fahrenheit?.() === true,
       starLink: this.deps.starLink?.() !== false,
+      gpuOnCards: this.deps.gpuOnCards?.() === true,
+      diskSpace: this.deps.diskSpace?.() === true,
       historyRev: this.deps.source.historyRevision?.() ?? 0,
       run: this.deps.run ?? ''
     }
@@ -267,6 +273,8 @@ export class PanelBridge {
       thresholds: plainJson(this.thresholds()) as unknown as FleetThresholds,
       fahrenheit: this.deps.fahrenheit?.() === true,
       starLink: this.deps.starLink?.() !== false,
+      gpuOnCards: this.deps.gpuOnCards?.() === true,
+      diskSpace: this.deps.diskSpace?.() === true,
       historyRev: this.deps.source.historyRevision?.() ?? 0,
       run: this.deps.run ?? '',
       recentMs: this.recentWindowMs()

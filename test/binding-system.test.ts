@@ -45,6 +45,46 @@ describe('a machine\'s network, disk, GPU and battery', () => {
     assert.deepEqual([m.battery?.present, m.battery?.pct, m.battery?.state, m.battery?.source, m.battery?.minutesRemaining, m.battery?.ageSec], [true, 82, 'charging', 'ac', 38, 20])
   })
 
+  test('each GPU in the order of its id, with its own figures and history', () => {
+    const gb = 2 ** 30
+    const gpu = (over: Record<string, unknown>) => ({ percent: null, name: null, memUsedBytes: null, memTotalBytes: null, tempC: null, powerW: null, powerLimitW: null, clockMhz: null, cores: null, ...over })
+    const devices = [
+      gpu({ id: '0000:41:00.0', name: 'NVIDIA RTX A6000', percent: 0, memUsedBytes: 12 * gb, memTotalBytes: 48 * gb, tempC: 38.4, powerW: 22.6, powerLimitW: 300 }),
+      gpu({ id: '0000:01:00.0', name: 'NVIDIA RTX A6000', percent: 97 })
+    ]
+    // The second GPU was idle until the last reading, and the first at work until then.
+    const gpus = { '0000:01:00.0': t30.map((_, i) => (i === 29 ? 97 : 0)), '0000:41:00.0': t30.map((_, i) => (i === 29 ? 0 : 60)) }
+    const m = fleetOf(machine({ system: { ...machine().system, gpu: { percent: 97, devices, ageMs: 5_000 }, temp: { cpuC: 60, gpuC: 84 } }, history: { t: t30, cpu: [], mem: [], gpus } })).machines[0]!
+    const [first, second] = m.gpu!.devices
+    assert.deepEqual([first?.id, first?.pct, first?.trend.live?.v, first?.stats?.peak], ['0000:01:00.0', 97, 97, 97])
+    assert.deepEqual([first?.memUsedBytes, first?.memPct, first?.tempC, first?.powerW, first?.cores], [null, null, null, null, null], 'what it does not report is not 0')
+    assert.deepEqual([second?.pct, second?.memPct, second?.tempC, second?.powerW, second?.powerLimitW, second?.stats?.peak], [0, 25, 38, 22.6, 300, 60])
+    assert.deepEqual([m.gpu?.pct, m.gpu?.ageSec, m.gpu?.trend.live?.v, m.gpu?.stats?.peak, Math.round(m.gpu!.stats!.avg)], [97, 5, 97, 97, 61], 'the busiest at each reading')
+    const hidden = fleetOf(machine({ system: { gpu: { percent: 88, devices: [gpu({ id: '0x1', percent: 5 })] } } })).machines[0]!
+    assert.equal(hidden.gpu?.pct, 5, 'the busiest of those shown, never one that is not')
+    const idle = fleetOf(machine({ system: { gpu: { percent: 0, devices: [gpu({ id: '0x1', percent: 0 })] } }, history: { t: t30, cpu: [], mem: [], gpus: { '0x1': t30.map(() => 0) } } })).machines[0]!
+    assert.deepEqual([idle.gpu?.pct, idle.gpu?.trend.live?.v, idle.gpu?.trend.points.length], [0, 0, 29], 'idle is a reading, not a gap')
+  })
+
+  test('a machine that gives one percentage (before 1.7) has one GPU, with its history and the GPU temperature', () => {
+    const m = fleetOf(machine({ system: { ...machine().system, temp: { cpuC: 60, gpuC: 71 } } })).machines[0]!
+    assert.equal(m.gpu?.devices.length, 1)
+    const [only] = m.gpu!.devices
+    assert.deepEqual([only?.id, only?.name, only?.pct, only?.tempC, only?.off, only?.stats?.peak], [null, null, 12, 71, false, 12])
+    const off = fleetOf(machine({ system: { ...machine().system, temp: { cpuC: 60, gpuC: null, gpuOff: true } } })).machines[0]!
+    assert.deepEqual([off.gpu?.devices[0]?.tempC, off.gpu?.devices[0]?.off], [null, true])
+  })
+
+  test('GPUs that say nothing of their use have no busiest one; hostile ones are bounded', () => {
+    const m = (gpu: unknown) => fleetOf(machine({ system: { gpu }, history: { t: [], cpu: [], mem: [] } })).machines[0]!.gpu
+    assert.deepEqual([m({ percent: null, devices: [{ id: '0x1', name: 'NVIDIA H100' }] })?.pct, m({ percent: null, devices: [{ id: '0x1' }] })?.devices[0]?.pct], [null, null])
+    assert.equal(m({ percent: null }), null)
+    assert.equal(m({ percent: null, devices: 'x' }), null)
+    const [d] = m({ percent: 5, devices: [{ id: '0x1', name: `A\u202eB${'n'.repeat(90)}`, percent: 900, memUsedBytes: 9, memTotalBytes: 3, tempC: 900, powerW: -1, clockMhz: 'fast' }, null, { id: 7 }] })!.devices
+    assert.deepEqual([d?.name?.length, d?.name?.includes('\u202e'), d?.pct, d?.memPct, d?.tempC, d?.powerW, d?.clockMhz], [48, false, 100, 100, null, null, null])
+    assert.equal(m({ percent: 5, devices: Array.from({ length: 40 }, (_, i) => ({ id: `0x${i}` })) })?.devices.length, 16)
+  })
+
   test('temperatures: whole °C in range, the zone and powered-down flags, null offline', () => {
     const sys = (temp: unknown) => ({ ...machine().system, temp })
     const m = (temp: unknown, over: Record<string, unknown> = {}) => fleetOf(machine({ system: sys(temp), ...over })).machines[0]!.temp
@@ -91,6 +131,18 @@ describe('a machine\'s network, disk, GPU and battery', () => {
   test('history columns merge with the 1.2 ones kept where either side has them', () => {
     const merged = mergeColumns({ t: [1, 2], cpu: [1, 2], mem: [1, 2], gpu: [5, 6] }, { t: [3], cpu: [3], mem: [3], rx: [100] }, 60_000)
     assert.deepEqual(merged, { t: [1, 2, 3], cpu: [1, 2, 3], mem: [1, 2, 3], rx: [null, null, 100], gpu: [5, 6, null] })
+  })
+
+  test("each GPU's history merges by its id: a gap where it was not there, gone once it is all gap", () => {
+    const at = (t: number[], gpus: Record<string, (number | null)[]>) => ({ t, cpu: t, mem: t, gpus })
+    const merged = mergeColumns(at([1, 2], { '0x1': [10, 20], '0x2': [0, 90] }), at([3], { '0x1': [30], '0x3': [5] }), 60_000)
+    assert.deepEqual(merged.gpus, { '0x1': [10, 20, 30], '0x2': [0, 90, null], '0x3': [null, null, 5] })
+    assert.deepEqual(mergeColumns(merged, { t: [4], cpu: [4], mem: [4] }, 60_000).gpus?.['0x1'], [10, 20, 30, null])
+    assert.deepEqual(mergeColumns(merged, at([10], { '0x1': [40] }), 7).gpus, { '0x1': [30, 40], '0x3': [5, null] }, 'the second has left the window')
+    assert.equal(mergeColumns({ t: [1], cpu: [1], mem: [1] }, { t: [2], cpu: [2], mem: [2] }, 60_000).gpus, undefined)
+    let restless = mergeColumns(undefined, undefined, 60_000)
+    for (let i = 1; i <= 40; i += 1) restless = mergeColumns(restless, at([i], { [`0x${i}`]: [i] }), 60_000)
+    assert.deepEqual([Object.keys(restless.gpus!).length, restless.gpus!['0x40']?.at(-1), restless.gpus!['0x1']], [16, 40, undefined], 'those seen last')
   })
 })
 

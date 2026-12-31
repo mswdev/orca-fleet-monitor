@@ -10,9 +10,16 @@
 // - A machine that stops answering while its memory is elevated says so, with its last reading.
 // - At most 6 notifications an hour per machine, with room always kept for a critical alert and for
 //   "stopped answering".
-import { neutralizeBidi } from './bounds.ts'
-import { gbText, memoryReasons, rank, type HealthSettings, type MemoryRules } from './health.ts'
+//
+// Disk space alerts go by the same rules, each disk with a run of its own, except that a machine's
+// disks share one notification when they alert at once, and there is no reminder: a disk can stay
+// full for days. Nothing is told of a machine that stops answering with a full disk.
+import { oneLine } from './bounds.ts'
+import { diskName, gbText, memoryReasons, rank, type HealthSettings, type MemoryRules } from './health.ts'
+import { SYSTEM_MAX_AGE } from './mac-system.ts'
 import type { HealthLevel, LostReading, MachineState } from './model.ts'
+import type { Disk } from '../panel/disks.mjs'
+import { diskSize } from '../panel/format.mjs'
 import { joinReasons, t } from '../panel/i18n.mjs'
 
 /** Readings in a row at strained before it alerts. */
@@ -31,7 +38,8 @@ export const RUN_GAP_MS = 2 * 60_000
  * alerts stop at 3, and critical alerts and reminders at 5, of everything but "stopped
  * answering", which has up to 2 of its own; so one is always left for it, and a critical alert
  * always has room after strained ones. A machine that stays critical is reminded every 10 minutes,
- * five times an hour.
+ * five times an hour. Disk alerts, at either level, stop where strained ones do: they never take a
+ * critical memory alert's place.
  */
 export const ALERT_CAP = { windowMs: 60 * 60_000, total: 6, strained: 3, reminder: 5, critical: 5, lost: 2 } as const
 /** A second "stopped answering" for one machine within this long is not shown unless its memory
@@ -64,7 +72,13 @@ export type MemoryReading = {
 /** A machine whose memory reading stopped arriving while it was elevated (src/poller.ts). */
 export type LostEvent = LostReading & { id: string; name: string }
 
-type Track = {
+/** One reading's disks (panel/disks.mjs), each with the level it is at; `at` as in MemoryReading. */
+export type DisksReading = { id: string; name: string; at: number; disks: readonly Disk[] }
+/** The most disks whose alerts are kept in mind for one machine: past it, the one read longest ago is
+ *  forgotten. */
+const MAX_DISK_RUNS = 32
+
+type Run = {
   /** Readings in a row at strained or worse, and at critical. */
   strainedRun: number
   criticalRun: number
@@ -72,10 +86,16 @@ type Track = {
   lastStrainedAt: number | null
   /** The highest level alerted since the last re-arm. */
   alerted: AlertLevel | null
-  /** When memory last dropped below strained after an alert; null while it is not below. */
+  /** When it last dropped below strained after an alert; null while it is not below. */
   calmSince: number | null
   /** The newest reading's time, so a reading out of order never moves time back. */
   lastAt: number | null
+}
+
+/** A machine's memory's run, and what is kept for the machine. */
+type Track = Run & {
+  /** Each disk's run, by name (the main one's by none), with the figures last counted in it. */
+  disks: Map<string, Run & { usedBytes: number; totalBytes: number }>
   /** When the last critical alert or reminder was sent. */
   lastCriticalAt: number | null
   /** What was sent in the last hour, for the cap. */
@@ -89,7 +109,9 @@ type Track = {
 export type AlertDeps = {
   /** The worker's steady clock. */
   now: () => number
+  /** The memory alerts setting, and the disk space one. */
   enabled: () => boolean
+  disksEnabled?: () => boolean
   health: () => HealthSettings
   memoryRules: () => MemoryRules | undefined
   /** A line for the plugin log (the cap holding a notification back). */
@@ -98,16 +120,38 @@ export type AlertDeps = {
 
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
 
-/** Control characters (C0, DEL, C1) and the Unicode line and paragraph separators. */
-const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g
-
-/** Text from another machine made fit for one line of a notification or the log: controls and
- *  line breaks become spaces, runs of space one, bidirectional controls U+FFFD. */
-export function oneLine(text: string): string {
-  return neutralizeBidi(text.replace(CONTROLS, ' ')).replace(/\s+/g, ' ').trim()
-}
-
 const plainName = (name: string, id: string): string => clip(oneLine(name) || oneLine(id) || t('alert.someMachine'), NAME_MAX)
+
+const newRun = (): Run => ({ strainedRun: 0, criticalRun: 0, lastStrainedAt: null, alerted: null, calmSince: null, lastAt: null })
+
+/** Counts one more reading, at `level`, into `run`: the level that has now held for long enough to
+ *  alert at, or null. `gapMs`: how far apart two strained readings may be and still be in a row. */
+function hold(run: Run, level: HealthLevel, readAt: number, gapMs: number): AlertLevel | null {
+  const at = Math.max(run.lastAt ?? Number.NEGATIVE_INFINITY, readAt)
+  run.lastAt = at
+  if (level === 'strained' || level === 'critical') {
+    if (run.lastStrainedAt !== null && at - run.lastStrainedAt > gapMs) {
+      run.strainedRun = 0
+      run.criticalRun = 0
+    }
+    run.strainedRun += 1
+    run.criticalRun = level === 'critical' ? run.criticalRun + 1 : 0
+    run.lastStrainedAt = at
+    run.calmSince = null
+  } else {
+    run.strainedRun = 0
+    run.criticalRun = 0
+    run.lastStrainedAt = null
+    if (run.alerted !== null) {
+      run.calmSince ??= at
+      if (at - run.calmSince >= ALERT_REARM_MS) {
+        run.alerted = null
+        run.calmSince = null
+      }
+    }
+  }
+  return run.criticalRun >= CRITICAL_CONFIRM_READINGS ? 'critical' : run.strainedRun >= ALERT_CONFIRM_READINGS ? 'strained' : null
+}
 
 export class MemoryAlerts {
   private readonly deps: AlertDeps
@@ -123,31 +167,7 @@ export class MemoryAlerts {
     const level = reading.level
     if (level === null) return null
     const track = this.track(reading.id)
-    const at = Math.max(track.lastAt ?? Number.NEGATIVE_INFINITY, reading.at)
-    track.lastAt = at
-    if (level === 'strained' || level === 'critical') {
-      if (track.lastStrainedAt !== null && at - track.lastStrainedAt > RUN_GAP_MS) {
-        track.strainedRun = 0
-        track.criticalRun = 0
-      }
-      track.strainedRun += 1
-      track.criticalRun = level === 'critical' ? track.criticalRun + 1 : 0
-      track.lastStrainedAt = at
-      track.calmSince = null
-    } else {
-      track.strainedRun = 0
-      track.criticalRun = 0
-      track.lastStrainedAt = null
-      if (track.alerted !== null) {
-        track.calmSince ??= at
-        if (at - track.calmSince >= ALERT_REARM_MS) {
-          track.alerted = null
-          track.calmSince = null
-        }
-      }
-    }
-    const held: AlertLevel | null =
-      track.criticalRun >= CRITICAL_CONFIRM_READINGS ? 'critical' : track.strainedRun >= ALERT_CONFIRM_READINGS ? 'strained' : null
+    const held = hold(track, level, reading.at, RUN_GAP_MS)
     if (held === null) return null
     const now = this.deps.now()
     let kind: AlertKind
@@ -160,6 +180,45 @@ export class MemoryAlerts {
     if (held === 'critical') track.lastCriticalAt = now
     track.sent.push({ at: now, kind })
     return this.notice(reading, held, kind, now)
+  }
+
+  /**
+   * A reading with a machine's disks in it. Returns one notification for all the disks it calls for
+   * one about, if any. A disk is read about once a minute and sent with every reading in between, so
+   * the same figures again are the same reading of it, until it could no longer be a carried one.
+   */
+  observeDisks(reading: DisksReading): AlertNotice | null {
+    if (!this.deps.disksEnabled?.()) return null
+    const track = this.track(reading.id)
+    const due: { run: Run; disk: Disk; level: AlertLevel }[] = []
+    for (const disk of reading.disks) {
+      const { usedBytes, totalBytes } = disk
+      const key = disk.main ? '' : (disk.name ?? '')
+      const last = track.disks.get(key)
+      if (last && last.usedBytes === usedBytes && last.totalBytes === totalBytes && reading.at - (last.lastAt ?? 0) < SYSTEM_MAX_AGE.spaceMs) continue
+      const run = Object.assign(last ?? newRun(), { usedBytes, totalBytes })
+      track.disks.delete(key)
+      track.disks.set(key, run)
+      if (track.disks.size > MAX_DISK_RUNS) track.disks.delete(track.disks.keys().next().value!)
+      // However far apart: a disk stays as it is while its machine is not heard from.
+      const level = hold(run, disk.level, reading.at, Number.POSITIVE_INFINITY)
+      if (level !== null && (run.alerted === null || rank(level) > rank(run.alerted))) due.push({ run, disk, level })
+    }
+    if (due.length === 0) return null
+    const now = this.deps.now()
+    if (!this.allowed(track, 'strained', now, reading.name, reading.id)) return null
+    for (const { run, level } of due) run.alerted = level
+    const level = due.some((d) => d.level === 'critical') ? 'critical' : 'strained'
+    track.sent.push({ at: now, kind: level })
+    const body = due.map(({ disk: d }) => t('alert.sentence', { text: t('alert.disk', { name: diskName(d) || t('act.startupDisk'), pct: d.usedPct, free: diskSize(d.freeBytes), total: diskSize(d.totalBytes) }) }))
+    return {
+      id: reading.id,
+      name: reading.name,
+      level,
+      kind: level,
+      title: clip(t('alert.title', { name: plainName(reading.name, reading.id), headline: t('alert.diskLevel', { level: t(`level.${level}`) }) }), TITLE_MAX),
+      body: clip(body.join(t('punct.sentence')), BODY_MAX)
+    }
   }
 
   /** A machine stopped answering (or its readings stopped) while its memory was elevated: one
@@ -215,7 +274,7 @@ export class MemoryAlerts {
   private track(id: string): Track {
     let track = this.tracks.get(id)
     if (!track) {
-      track = { strainedRun: 0, criticalRun: 0, lastStrainedAt: null, alerted: null, calmSince: null, lastAt: null, lastCriticalAt: null, sent: [], heldBackAt: null, lastLost: null }
+      track = { ...newRun(), disks: new Map(), lastCriticalAt: null, sent: [], heldBackAt: null, lastLost: null }
       this.tracks.set(id, track)
     }
     return track
@@ -238,7 +297,7 @@ export class MemoryAlerts {
             : others < ALERT_CAP.critical)
     if (!room && (track.heldBackAt === null || now - track.heldBackAt >= ALERT_CAP.windowMs)) {
       track.heldBackAt = now
-      this.deps.log?.(`memory alert for ${plainName(name, id)} held back: ${all} sent in the last hour`)
+      this.deps.log?.(`alert for ${plainName(name, id)} held back: ${all} sent in the last hour`)
     }
     return room
   }

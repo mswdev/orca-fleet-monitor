@@ -1,5 +1,6 @@
 // The person's settings (contributes.settings), read defensively: Orca checks types against the
 // manifest, but values can still be out of range or in the wrong order.
+import { isEnvironmentId, isSshAddress } from './bounds.ts'
 import { DEFAULT_HEALTH, DEFAULT_MEMORY_RULES, orderedThresholds, type HealthSettings, type MemoryRules } from './health.ts'
 
 export type FleetSettings = {
@@ -20,6 +21,12 @@ export type FleetSettings = {
   fahrenheit: boolean
   /** The "Star on GitHub" link at the foot of the overview. */
   starLink: boolean
+  /** A GPU line on the machine cards, beside CPU and memory. */
+  gpuOnCards: boolean
+  /** Disk space: on the machine cards and pages, in health and as alerts. */
+  diskSpace: boolean
+  /** The machines read over SSH: each one's address, by its environment id. */
+  sshMachines: Readonly<Record<string, string>>
   /** The language Fleet Monitor speaks: 'auto' follows Orca's, else a language's id
    *  (panel/locales). */
   language: string
@@ -36,6 +43,9 @@ export const DEFAULT_SETTINGS: FleetSettings = {
   memoryAlerts: true,
   fahrenheit: false,
   starLink: true,
+  gpuOnCards: false,
+  diskSpace: true,
+  sshMachines: {},
   language: 'auto'
 }
 
@@ -48,6 +58,19 @@ function numberSetting(raw: Record<string, unknown>, key: string, fallback: numb
   const value = raw[key]
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
   return Math.min(max, Math.max(min, value))
+}
+
+/** The setting that keeps the machines read over SSH, as JSON: Orca's settings hold no lists. */
+export const SSH_SETTING = 'sshMachines'
+
+function sshMachines(value: unknown): Record<string, string> {
+  try {
+    const saved: unknown = typeof value === 'string' && value ? JSON.parse(value) : null
+    if (!saved || typeof saved !== 'object') return {}
+    return Object.fromEntries(Object.entries(saved).filter(([id, address]) => isEnvironmentId(id) && isSshAddress(address)))
+  } catch {
+    return {}
+  }
 }
 
 export function readSettings(raw: Record<string, unknown> | null | undefined): FleetSettings {
@@ -79,6 +102,9 @@ export function readSettings(raw: Record<string, unknown> | null | undefined): F
     memoryAlerts: r.memoryAlerts !== false,
     fahrenheit: r.fahrenheit === true,
     starLink: r.starLink !== false,
+    gpuOnCards: r.gpuOnCards === true,
+    diskSpace: r.diskSpace !== false,
+    sshMachines: sshMachines(r[SSH_SETTING]),
     language: typeof r.language === 'string' && r.language.trim() ? r.language.trim() : 'auto'
   }
 }

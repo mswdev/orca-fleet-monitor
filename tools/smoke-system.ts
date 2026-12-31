@@ -1,24 +1,29 @@
 // Runs this computer's real system and process readers for about 25 seconds, outside Orca, and
 // prints what they read. CI runs it on Linux and Windows runners, where the unit tests (which feed
 // the parsers recorded text) cannot tell whether the real files and counters look the way the
-// parsers expect. It exits 1 when a reading every machine has is missing or out of shape.
+// parsers expect. Then it reads this computer the way src/ssh.ts reads another, all but `ssh`
+// itself. It exits 1 when a reading every machine has is missing or out of shape.
 //
 //   node tools/smoke-system.ts
 //
 // A runner has no battery, and no GPU but a software display adapter, so those are printed but
 // never required; nor are temperatures, which a virtual machine seldom has.
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { performance } from 'node:perf_hooks'
+import { createInterface } from 'node:readline'
+import { decodeBeacon } from '../src/beacon.ts'
 import { LinuxProcessSampler } from '../src/linux-processes.ts'
 import { LinuxSystemReader } from '../src/linux-system.ts'
 import { MacSystemReader } from '../src/mac-system.ts'
 import type { MacSystem } from '../src/model.ts'
-import type { ProcessSource } from '../src/monitor.ts'
+import type { ProcessSource } from '../src/readings.ts'
 import { ProcessSampler, type ProcessTable } from '../src/processes.ts'
 import type { SystemReader } from '../src/sampler.ts'
+import { mismatch, remoteProgram, sshArguments } from '../src/ssh.ts'
 import { PowerShellHost } from '../src/win-host.ts'
 import { WindowsOwners } from '../src/win-owners.ts'
 import { WindowsProcessSampler } from '../src/win-processes.ts'
@@ -57,6 +62,19 @@ function work(ms: number): void {
   const until = performance.now() + ms
   let x = 0
   while (performance.now() < until) x += Math.sqrt(x + 1)
+}
+
+/** What `ssh` would run here to read this computer from another one, in this system's own shell. */
+async function readOverSsh(): Promise<void> {
+  const child = spawn(sshArguments('far', platform === 'win32').at(-1)!, { shell: true, cwd: os.tmpdir(), stdio: ['pipe', 'pipe', 'inherit'] })
+  const ended = once(child, 'close')
+  child.stdin.end(remoteProgram(null))
+  const line = await Promise.race([once(createInterface(child.stdout), 'line').then(([first]) => String(first)), ended.then(() => null)])
+  const beacon = decodeBeacon(line ?? '')
+  check(beacon !== null, 'over SSH: the launcher finds a Node here, which runs the program it is sent')
+  check(beacon !== null && mismatch(beacon, { totalMemory: os.totalmem(), cores: cores() }, platform) === null, 'over SSH: its reading is taken for this machine')
+  child.stdout.destroy()
+  check(await Promise.race([ended.then(() => true), sleep(20_000).then(() => false)]), 'over SSH: it ends when the connection does')
 }
 
 /** Windows' display adapters as WMI lists them: name, device id and driver file. */
@@ -112,7 +130,7 @@ async function main(): Promise<void> {
   const disk = snapshot?.disk ?? null
   check(isCount(disk?.totalBytes) && isCount(disk?.usedBytes) && disk!.totalBytes! > 2 ** 30 && disk!.usedBytes! <= disk!.totalBytes!, 'disk: space used and total')
   check(isCount(disk?.readBytesPerSec) && isCount(disk?.writeBytesPerSec), 'disk: bytes per second read and written')
-  console.log(`     gpu: ${snapshot?.gpu ? `${snapshot.gpu.percent}%` : 'none reported'}; battery: ${snapshot?.battery ? JSON.stringify(snapshot.battery) : 'none reported'}`)
+  console.log(`     gpu: ${snapshot?.gpu ? JSON.stringify(snapshot.gpu) : 'none reported'}; battery: ${snapshot?.battery ? JSON.stringify(snapshot.battery) : 'none reported'}`)
   console.log(`     temperature: ${snapshot?.temp ? JSON.stringify(snapshot.temp) : 'none reported'}`)
   // What the reader's "is there a real GPU" rule had to go on, for whoever reads this log.
   if (platform === 'win32') console.log(`     display adapters: ${displayAdapters()}`)
@@ -163,6 +181,7 @@ const watchdog = setTimeout(() => {
 }, 120_000)
 try {
   await main()
+  await readOverSsh()
 } catch (error) {
   console.log(error)
   failures.push('the script threw')

@@ -64,6 +64,11 @@ export class FakeNode {
     return false
   }
 
+  get nextSibling(): FakeNode | null {
+    const siblings = this.parentNode?.childNodes ?? []
+    return siblings[siblings.indexOf(this) + 1] ?? null
+  }
+
   contains(other: FakeNode | null): boolean {
     for (let node = other; node; node = node.parentNode) if (node === this) return true
     return false
@@ -261,8 +266,9 @@ export class FakeElement extends FakeNode {
     if (this.captured === pointerId) this.captured = null
   }
 
+  /** One selector, or a list of them whose later ones start with a class or an attribute. */
   matches(selector: string): boolean {
-    return matchesSelector(this, selector)
+    return selector.split(/, (?=[.[])/).some((one) => matchesSelector(this, one))
   }
 
   closest(selector: string): FakeElement | null {
@@ -395,6 +401,12 @@ export class FakeDocument extends FakeNode {
     this.documentElement.append(this.head, this.body)
     this.documentElement.parentNode = null
     this.activeElement = this.body
+  }
+
+  /** Whether typing goes to this page; false while another part of Orca has the keyboard. */
+  focused = true
+  hasFocus(): boolean {
+    return this.focused
   }
 
   createElement(tag: string): FakeElement {

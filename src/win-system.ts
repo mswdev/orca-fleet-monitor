@@ -8,12 +8,13 @@
 //             and used = size − what is free to this user;
 //             `disk` about every 20 s: bytes read and written per second over every physical
 //             disk, from the PhysicalDisk counters' cumulative totals
-//   GPU       `gpu` about every 30 s: the "GPU Engine" counters' utilisation between two
-//             requests, the busiest GPU when there are several; none before Windows 10 1709
+//   GPU       `gpu` about every 30 s: each GPU's utilisation between two requests, from the "GPU
+//             Engine" counters, its name and its memory; none before Windows 10 1709. An NVIDIA
+//             GPU's temperature and power join it from nvidia-smi.exe (see temp)
 //   battery   `bat` about once a minute: power line, charge, charging or not, time remaining
 //   temp      `temp` about every 30 s: the hottest ACPI thermal zone, which may not be the CPU's
 //             own sensor; and, on a computer with no battery, nvidia-smi.exe about every 30 s, run
-//             by itself rather than through PowerShell: the hottest NVIDIA GPU. A laptop's is not
+//             by itself rather than through PowerShell: the NVIDIA GPUs'. A laptop's is not
 //             asked: its NVIDIA GPU sleeps while the integrated one works, and nvidia-smi would
 //             wake it, which Windows gives no plain way to tell beforehand. Other GPUs' sensors
 //             are only reached through native code (see src/win-host.ts)
@@ -29,12 +30,12 @@
 // GPU figure matched Windows' own counters and nvidia-smi under load there (50% against 50%).
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { NVIDIA_SMI_ARGS, NVIDIA_SMI_MAX_BYTES, parseNvidiaSmiTemp } from './linux-system.ts'
+import { NVIDIA_SMI_MAX_BYTES, readNvidiaSmi, type NvidiaReading } from './linux-system.ts'
 import { createRunBounded, type ExecFile, type ExecResult } from './mac-memory.ts'
-import { diskSpaceOf, due, heldTemp, interfaceLabel, MAX_VOLUMES, plausibleTemp, realStatfs, SYSTEM_CADENCE, systemSnapshot, VOLUME_NAME_MAX, type Held, type StatFs } from './mac-system.ts'
+import { diskSpaceOf, due, GPU_NAME_MAX, gpuDevice, gpuMemory, heldTemp, interfaceLabel, MAX_GPUS, MAX_VOLUMES, plausibleTemp, realStatfs, SYSTEM_CADENCE, SYSTEM_MAX_AGE, systemSnapshot, VOLUME_NAME_MAX, type Held, type StatFs } from './mac-system.ts'
 
 export { interfaceLabel }
-import type { BatteryReading, MacSystem, NetReading, TempReading, WinMemory, VolumeReading } from './model.ts'
+import type { BatteryReading, GpuDevice, GpuReading, MacSystem, NetReading, TempReading, WinMemory, VolumeReading } from './model.ts'
 import { PowerShellHost, programFiles, readEnv, systemRoot } from './win-host.ts'
 
 /** How long PowerShell has to answer one request. Long, because a slow answer costs nothing
@@ -70,11 +71,56 @@ export function parseDiskAnswer(answer: unknown): { read: number; write: number 
   return a && isCount(a.r) && isCount(a.w) ? { read: a.r, write: a.w } : null
 }
 
-/** `gpu`'s answer, `{ p }`: the busiest GPU's utilisation, 0 to 100, as a whole number; null when
- *  there is none (no such counters, or the first request) or it is out of shape. */
-export function parseGpuAnswer(answer: unknown): number | null {
-  const p = record(answer)?.p
-  return typeof p === 'number' && p >= 0 && p <= 100 ? Math.round(p) : null
+/** An adapter's LUID as the counters' instance names have it, `0x00000000_0x0000CB4A`, or as the
+ *  registry does, one number in hexadecimal: `0xcb4a` either way. Null for anything else. */
+function luidOf(text: unknown): string | null {
+  const parts = typeof text === 'string' ? /^(?:0x([0-9a-f]{1,8})_0x)?([0-9a-f]{1,16})$/i.exec(text) : null
+  return parts ? `0x${((BigInt(`0x${parts[1] ?? 0}`) << 32n) | BigInt(`0x${parts[2]}`)).toString(16)}` : null
+}
+
+/** The registry's vendor id for Microsoft: its software adapter, which is no GPU. */
+const MICROSOFT_VENDOR = 0x1414
+
+/**
+ * `gpu`'s answer, `{ p, u, m, c }`: the busiest GPU's utilisation, 0 to 100, as a whole number; by
+ * LUID, each adapter's utilisation (`u`; one that nothing used is not there) and bytes of its own
+ * memory in use (`m`); and each adapter in the registry (`c`): its LUID, name, maker and memory. An
+ * adapter is a GPU when the counters and the registry both have its LUID: the registry also keeps
+ * those of earlier starts, and the counters have copies of a GPU made for a remote desktop. Null
+ * when there is no figure (no such counters, or the first request) or it is out of shape.
+ */
+export function parseGpuAnswer(answer: unknown): GpuReading | null {
+  const a = record(answer)
+  if (typeof a?.p !== 'number' || !(a.p >= 0 && a.p <= 100)) return null
+  const byLuid = (value: unknown) => new Map(Object.entries(record(value) ?? {}).flatMap(([l, n]) => (luidOf(l) && typeof n === 'number' ? [[luidOf(l)!, n]] : [])))
+  const use = byLuid(a.u)
+  const memory = byLuid(a.m)
+  const devices = new Map<string, GpuDevice>()
+  for (const row of Array.isArray(a.c) ? a.c : []) {
+    const { l, n, v, t } = record(row) ?? {}
+    const id = luidOf(l)
+    if (id === null || v === MICROSOFT_VENDOR || !(use.has(id) || memory.has(id)) || devices.size >= MAX_GPUS) continue
+    devices.set(
+      id,
+      gpuDevice(id, {
+        name: typeof n === 'string' ? n.trim().slice(0, GPU_NAME_MAX) || null : null,
+        percent: Math.round(Math.min(100, Math.max(0, use.get(id) ?? 0))),
+        ...gpuMemory(memory.get(id) ?? null, typeof t === 'number' ? t : null)
+      })
+    )
+  }
+  return { percent: Math.round(a.p), ...(devices.size > 0 ? { devices: [...devices.values()] } : {}) }
+}
+
+/** `devices` with the temperature and power nvidia-smi gives for them. The two know a GPU only by
+ *  its name in common, so two GPUs of one name get neither, rather than perhaps each other's. */
+export function withNvidia(devices: readonly GpuDevice[], nvidia: readonly GpuDevice[]): GpuDevice[] {
+  // Older drivers' nvidia-smi leaves the maker out.
+  const named = (list: readonly GpuDevice[], name: string | null) => list.filter((d) => d.name?.replace(/^NVIDIA /, '') === name?.replace(/^NVIDIA /, ''))
+  return devices.map((d) => {
+    const [card, ...more] = d.name === null || named(devices, d.name).length > 1 ? [] : named(nvidia, d.name)
+    return card && more.length === 0 ? { ...d, tempC: card.tempC, powerW: card.powerW, powerLimitW: card.powerLimitW } : d
+  })
 }
 
 /** `temp`'s answer, `{ z }`: the hottest thermal zone, in kelvin, as a zone's figure (`cpuZone`);
@@ -237,14 +283,14 @@ export class WindowsSystemReader {
   private diskCounters: { read: number; write: number; at: number } | null = null
   private diskIo: Held<{ read: number | null; write: number | null }> | null = null
   private diskIoTriedAt = Number.NEGATIVE_INFINITY
-  private gpu: Held<number> | null = null
+  private gpu: Held<GpuReading> | null = null
   private gpuTriedAt = Number.NEGATIVE_INFINITY
   private gpuAsked = false
   private temp: Held<TempReading> | null = null
   private tempTriedAt = Number.NEGATIVE_INFINITY
-  /** nvidia-smi's hottest GPU (a computer with no battery only), the places it may be that are
-   *  still worth trying, and its runs in a row that gave no temperature. */
-  private nvidiaTemp: Held<number | null> | null = null
+  /** nvidia-smi's GPUs (a computer with no battery only), the places it may be that are still worth
+   *  trying, and its runs in a row that gave no temperature. */
+  private nvidia: Held<NvidiaReading> | null = null
   private nvidiaTriedAt = Number.NEGATIVE_INFINITY
   private nvidiaPaths: string[]
   private nvidiaFailures = 0
@@ -298,7 +344,11 @@ export class WindowsSystemReader {
   snapshot(): MacSystem | null {
     if (this.platform !== 'win32') return null
     const now = this.mono()
-    const system = systemSnapshot({ net: this.net, diskIo: this.diskIo, space: this.space, volumes: this.volumes, gpu: this.gpu, battery: this.battery, temp: heldTemp(this.temp, this.nvidiaTemp, now) }, now)
+    const nvidia = this.nvidia && now - this.nvidia.at <= SYSTEM_MAX_AGE.tempMs ? this.nvidia : null
+    const { gpu } = this
+    const joined = gpu?.value.devices && nvidia ? { ...gpu, value: { ...gpu.value, devices: withNvidia(gpu.value.devices, nvidia.value.devices) } } : gpu
+    const nvidiaTemp = nvidia ? { value: nvidia.value.tempC, at: nvidia.at } : null
+    const system = systemSnapshot({ net: this.net, diskIo: this.diskIo, space: this.space, volumes: this.volumes, gpu: joined, battery: this.battery, temp: heldTemp(this.temp, nvidiaTemp, now) }, now)
     const memory = this.memory
     const age = memory ? Math.max(0, Math.round(now - memory.at)) : null
     if (!memory || age === null || age > WIN_MEMORY_MAX_AGE_MS) return system
@@ -386,8 +436,8 @@ export class WindowsSystemReader {
 
   private async readGpu(now: number): Promise<void> {
     this.gpuTriedAt = now
-    const percent = parseGpuAnswer(await this.ask('gpu'))
-    if (percent !== null) this.gpu = { value: percent, at: this.mono() }
+    const reading = parseGpuAnswer(await this.ask('gpu'))
+    if (reading) this.gpu = { value: reading, at: this.mono() }
     // PowerShell's first answer is always null: it has only then taken the samples the next is
     // worked out from. So the second is asked for with the next reading, not half a minute on.
     // Once only: a computer without these counters answers null every time.
@@ -401,20 +451,21 @@ export class WindowsSystemReader {
     if (temp) this.temp = { value: temp, at: this.mono() }
   }
 
-  /** The hottest NVIDIA GPU, from the first place nvidia-smi is. One that is not there is not
+  /** The NVIDIA GPUs, from the first place nvidia-smi is. One that is not there is not
    *  tried again; with none left, nvidia-smi is never run. */
   private async readNvidia(now: number): Promise<void> {
     this.nvidiaTriedAt = now
     while (this.nvidiaPaths.length > 0) {
-      const out = await this.exec(this.nvidiaPaths[0]!, NVIDIA_SMI_ARGS, { timeout: NVIDIA_SMI_TIMEOUT_MS, maxBuffer: NVIDIA_SMI_MAX_BYTES, env: this.childEnv })
-      if (isMissing(out.error)) {
+      const file = this.nvidiaPaths[0]!
+      const { error, reading } = await readNvidiaSmi((args) => this.exec(file, args, { timeout: NVIDIA_SMI_TIMEOUT_MS, maxBuffer: NVIDIA_SMI_MAX_BYTES, env: this.childEnv }))
+      if (isMissing(error)) {
         this.nvidiaPaths.shift()
         continue
       }
-      const c = out.error ? null : parseNvidiaSmiTemp(out.stdout)
-      this.nvidiaFailures = c === null ? this.nvidiaFailures + 1 : 0
-      // A run that gives nothing carries the last figure until it is too old.
-      if (c !== null) this.nvidiaTemp = { value: c, at: this.mono() }
+      const got = reading && reading.tempC !== null
+      this.nvidiaFailures = got ? 0 : this.nvidiaFailures + 1
+      // A run that gives nothing carries the last figures until they are too old.
+      if (got) this.nvidia = { value: reading, at: this.mono() }
       return
     }
   }

@@ -22,6 +22,12 @@ export function size(bytes) {
   return bytes >= GIB ? `${gb(bytes)} GB` : `${Math.max(0, Math.round(bytes / MIB))} MB`
 }
 
+/** A disk's space as the OS gives it (decimal): "8.2 GB", "582 GB", "1.42 TB". */
+export function diskSize(bytes) {
+  const gb = bytes / 1e9
+  return gb >= 999.5 ? `${Number((gb / 1000).toFixed(2))} TB` : `${Number(gb.toFixed(gb < 100 ? 1 : 0))} GB`
+}
+
 /** A temperature given in °C: "62 °C", or in Fahrenheit "144 °F". A dash when unknown. */
 export function temperature(celsius, fahrenheit = false) {
   if (!finite(celsius)) return '–'

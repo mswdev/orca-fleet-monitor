@@ -27,6 +27,8 @@ function fakeOrca(options: { snapshots?: unknown[]; heartbeatSeq?: () => number;
           return list[Math.min(snapshotIndex++, list.length - 1)]
         }
         if (name === 'fleet.heartbeat') return { ok: true, mode: 'fast', seq: options.heartbeatSeq?.() ?? 0 }
+        if (name === 'fleet.ssh' && (input as { id: string }).id === 'gone') throw new Error('not kept')
+        if (name === 'fleet.ssh') return { ok: (input as { address: string }).address !== '-x' }
         if (name === 'fleet.retry') return { ok: (input as { id?: string } | undefined)?.id === 'env-a' }
         throw Object.assign(new Error('nope'), { code: 'unknown_method' })
       },
@@ -133,6 +135,28 @@ describe('createFleetBinding', () => {
     assert.equal(readyView(binding.current()).starLink, false)
     fake.post(update(5, 20_000, {}, { starLink: true }))
     assert.equal(readyView(binding.current()).starLink, true)
+  })
+
+  test('the GPU line on machine cards is there only while the setting is on', async () => {
+    const fake = fakeOrca({ snapshots: [snapshot(3, 10_000)] })
+    const { binding } = bind(fake)
+    await binding.ready
+    assert.equal(readyView(binding.current()).gpuOnCards, false, 'an older worker says nothing: not shown')
+    fake.post(update(4, 15_000, {}, { gpuOnCards: true }))
+    assert.equal(readyView(binding.current()).gpuOnCards, true)
+    fake.post(update(5, 20_000, {}, { gpuOnCards: 'yes' }))
+    assert.equal(readyView(binding.current()).gpuOnCards, false)
+  })
+
+  test('disks are on the cards and pages only while the setting is on', async () => {
+    const fake = fakeOrca({ snapshots: [snapshot(3, 10_000)] })
+    const { binding } = bind(fake)
+    await binding.ready
+    assert.equal(readyView(binding.current()).diskSpace, false, 'an older worker says nothing: not shown')
+    fake.post(update(4, 15_000, {}, { diskSpace: true }))
+    assert.equal(readyView(binding.current()).diskSpace, true)
+    fake.post(update(5, 20_000, {}, { diskSpace: false }))
+    assert.equal(readyView(binding.current()).diskSpace, false)
   })
 
   test('a snapshot from an older worker without thresholds gets the defaults', async () => {
@@ -268,6 +292,16 @@ describe('createFleetBinding', () => {
     assert.equal(await binding.retry('env-a'), true)
     assert.equal(await binding.retry('env-gone'), false)
     assert.deepEqual(fake.inputs.slice(-2), [{ id: 'env-a' }, { id: 'env-gone' }])
+  })
+
+  test('ssh: taken, an address it cannot use, and one that could not be kept', async () => {
+    const { orca, inputs } = fakeOrca({ snapshots: [snapshot(1, 0)] })
+    const binding = createFleetBinding(orca, { setInterval: () => 0, clearInterval: () => {} })
+    await binding.ready
+    assert.deepEqual([await binding.ssh('env-a', 'far'), await binding.ssh('env-a', '-x'), await binding.ssh('gone', 'far')], [true, false, null])
+    assert.deepEqual(inputs.at(-3), { id: 'env-a', address: 'far' })
+    binding.dispose()
+    assert.equal(await binding.ssh('env-a', 'far'), null)
   })
 
   test('heartbeats every 5 s only while visible; coming back re-fetches', async () => {

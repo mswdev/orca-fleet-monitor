@@ -8,12 +8,10 @@
          sample fleet. tools/preview/shoot-readme.mjs saves every element that has a data-shot
          attribute as <data-shot>-<theme>.png, with a transparent page behind its rounded corners.
 
-         ?scene=hero     hero: the overview beside one machine's detail, on a backdrop
-         ?scene=levels   level-basic and level-full: the top of a basic and of a full machine's
-                         detail, down to the end of the CPU section, each under a caption
-         ?scene=memory   memory: a full machine's memory section
-         ?scene=install  install: a basic machine's install row, open
-         ?scene=activity activity: this computer's Activity tab, its tiles and the top of its list
+         ?scene=hero  hero: the overview beside one machine's detail, on a backdrop
+         ?scene=gpus  gpus: a machine with four GPUs, its first two and the top of the others
+         ?scene=ssh   ssh: a machine that cannot run plugins: its row open at the SSH address, beside
+                      the question asked when its key is new
          ?theme=light|dark
 
          Nothing here depends on how tall a section is: sizes are measured from what the panel
@@ -66,24 +64,6 @@
         pointer-events: none;
       }
       .dark .tile::after { box-shadow: inset 0 0 0 1px #2f3038; }
-      .caption {
-        position: absolute;
-        inset: 0 0 auto 0;
-        z-index: 1;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        height: 38px;
-        padding: 0 16px;
-        box-sizing: border-box;
-        border-bottom: 1px solid #dfe0e6;
-        background: #ffffff;
-        color: #5f6370;
-        font: 13px/1 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-      }
-      .caption b { color: #1a1b1f; font-weight: 650; }
-      .dark .caption { border-color: #2f3038; background: #1b1c20; color: #a0a3ad; }
-      .dark .caption b { color: #ececf1; }
       /* Where a panel goes on below what is shown, its last pixels fade into the background. */
       .fade {
         position: absolute;
@@ -98,16 +78,12 @@
   <body>
     <div id="stage"></div>
     <script type="module">
-      import { sampleSnapshot } from './sample-fleet.mjs'
-
       const params = new URLSearchParams(location.search)
       const theme = params.get('theme') === 'dark' ? 'dark' : 'light'
       const scene = params.get('scene') ?? 'hero'
       document.documentElement.classList.toggle('dark', theme === 'dark')
       const stage = document.getElementById('stage')
 
-      const TILE_WIDTH = 400
-      const CAPTION = 38
       /** Just under the gap between two sections, so a crop shows nothing of its neighbours. */
       const PAD = 9
 
@@ -116,20 +92,11 @@
         throw new Error(message)
       }
 
-      // The machines to show, chosen by what they are and not by an id that the sample might
-      // rename: the busiest remote machine at the full level, and the first one at the basic level.
-      const remotes = sampleSnapshot('live').machines.filter((m) => m.kind === 'remote' && m.online)
-      const full = remotes.filter((m) => m.tier === 'full').sort((a, b) => (b.cpu?.percent ?? 0) - (a.cpu?.percent ?? 0))[0]
-      const basic = remotes.find((m) => m.tier === 'basic')
-      if (!full || !basic) fail('The sample fleet needs an online remote machine at the full level and one at the basic level.')
-      const detailOf = (machine, extra = '') => `state=live&machine=${encodeURIComponent(machine.id)}${extra}`
-
       function panel(query, width, height) {
         const frame = document.createElement('iframe')
         frame.width = String(width)
         frame.height = String(height)
         frame.title = 'Fleet Monitor panel'
-        // The 1.2 frame: the sample fleet with what 1.2 adds (activity-sample.mjs).
         frame.src = `activity-frame.html?${query}&theme=${theme}`
         return frame
       }
@@ -155,31 +122,27 @@
         node.style.height = `${height}px`
         parent.append(node)
       }
-      function tile(shot) {
+      /** A tile of the panel in `state`, from `selector` down, and where in the tile a part of it ends. */
+      async function tile(state, width, selector) {
         const node = document.createElement('div')
         node.className = 'tile'
-        node.dataset.shot = shot
-        node.style.width = `${TILE_WIDTH}px`
+        node.style.width = `${width}px`
         stage.append(node)
-        return node
-      }
-      /** A tile holding exactly one section of a panel. */
-      async function section(shot, query, selector) {
-        const node = tile(shot)
-        const frame = panel(query, TILE_WIDTH, 2400)
+        const frame = panel(`state=${state}`, width, 2400)
         node.append(frame)
-        const rect = rectOf(await ready(frame), selector, shot)
-        frame.style.top = `${PAD - rect.top}px`
-        node.style.height = `${Math.round(rect.height + PAD * 2)}px`
+        const doc = await ready(frame)
+        const top = rectOf(doc, selector, state).top - PAD
+        frame.style.top = `${-top}px`
+        return { node, endOf: (part) => rectOf(doc, part, state).bottom - top }
       }
 
       if (scene === 'hero') {
-        const size = { width: 1100, height: 724, margin: 25 }
+        const size = { width: 1100, height: 860, margin: 25 }
         stage.className = 'hero'
         stage.dataset.shot = 'hero'
         stage.style.width = `${size.width}px`
         stage.style.height = `${size.height}px`
-        const frames = [panel('state=live', 360, 672), panel(detailOf(full), 632, 672)]
+        const frames = [panel('state=cards-disks', 360, 810), panel('state=overview-disk-several', 662, 810)]
         const windows = frames.map((frame) => {
           const box = document.createElement('div')
           box.className = 'window'
@@ -197,48 +160,22 @@
           frames[i].height = String(Math.min(drawn, room))
           if (drawn > room + 8) fade(windows[i], 44)
         })
-      } else if (scene === 'levels') {
-        const specs = [
-          { shot: 'level-basic', machine: basic, caption: ['Basic', 'nothing installed on the remote'] },
-          { shot: 'level-full', machine: full, caption: ['Full', 'Fleet Monitor on the remote too'] }
-        ]
-        const tiles = await Promise.all(
-          specs.map(async (spec) => {
-            const node = tile(spec.shot)
-            const frame = panel(detailOf(spec.machine), TILE_WIDTH, 2400)
-            frame.style.top = `${CAPTION}px`
-            const caption = document.createElement('div')
-            caption.className = 'caption'
-            caption.append(Object.assign(document.createElement('b'), { textContent: spec.caption[0] }), Object.assign(document.createElement('span'), { textContent: spec.caption[1] }))
-            node.append(frame, caption)
-            return { node, cpuEnd: rectOf(await ready(frame), '[data-key="cpu"]', spec.shot).bottom }
-          })
-        )
-        // Both tiles are as tall as the longer CPU section needs. The shorter one shows the start
-        // of what comes next, faded out.
-        const height = Math.ceil(Math.max(...tiles.map((t) => t.cpuEnd))) + 8
+      } else if (scene === 'gpus') {
+        const { node, endOf } = await tile('overview-gpus-first', 700, '[data-move="gpu:1"]')
+        node.dataset.shot = 'gpus'
+        node.style.height = `${Math.round(endOf('[data-move="gpu:2"]') + 64)}px`
+        fade(node, 44)
+      } else if (scene === 'ssh') {
+        stage.dataset.shot = 'ssh'
+        const row = '[data-key="access"]'
+        const tiles = await Promise.all(['overview-ssh-headless-typed', 'overview-ssh-host-key'].map((state) => tile(state, 412, row)))
+        // Both as tall as the longer row. The shorter one shows the start of what comes next, faded out.
+        const height = Math.round(Math.max(...tiles.map((t) => t.endOf(row))) + PAD)
         for (const t of tiles) {
-          t.node.style.height = `${CAPTION + height}px`
-          const spare = Math.round(height - t.cpuEnd - 10)
+          t.node.style.height = `${height}px`
+          const spare = Math.round(height - t.endOf(row) - PAD)
           if (spare > 12) fade(t.node, spare)
         }
-      } else if (scene === 'memory') {
-        await section('memory', detailOf(full), '[data-key="memory"]')
-      } else if (scene === 'install') {
-        await section('install', detailOf(basic, '&install=open'), '[data-key="install"]')
-      } else if (scene === 'activity') {
-        // This computer's Activity tab: its tiles and the top of its process list, faded out.
-        const node = tile('activity')
-        const frame = panel('machine=mbp&tab=activity', TILE_WIDTH, 2400)
-        node.append(frame)
-        const doc = await ready(frame)
-        const top = rectOf(doc, '.fm-top', 'activity').top
-        const rows = [...doc.querySelectorAll('.fm-proc')]
-        if (rows.length < 10) fail('activity: the process list did not arrive')
-        const bottom = rows[9].getBoundingClientRect().bottom
-        frame.style.top = `${-top}px`
-        node.style.height = `${Math.round(bottom - top + 4)}px`
-        fade(node, 56)
       } else {
         fail(`No scene called ${scene}`)
       }

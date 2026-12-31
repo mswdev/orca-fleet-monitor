@@ -96,8 +96,8 @@ describe('parseEnvironments', () => {
   test('keeps one entry per runtime, drops the local runtime and entries without an id', () => {
     const list = parseEnvironments(parseEnvelope(fixtureText('environments.json')), 'rt-local-0000')
     assert.deepEqual(list, [
-      { id: 'env-0001', name: 'Build Box', runtimeId: 'rt-remote-0001' },
-      { id: 'env-0002', name: 'Render Node', runtimeId: 'rt-remote-0002' }
+      { id: 'env-0001', name: 'Build Box', runtimeId: 'rt-remote-0001', platform: null, address: 'example.invalid' },
+      { id: 'env-0002', name: 'Render Node', runtimeId: 'rt-remote-0002', platform: null, address: null }
     ])
   })
 

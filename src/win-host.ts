@@ -35,7 +35,11 @@
 //          though those too have engine counters. They are told by their device id (ROOT,
 //          VMBUS or SWD) or by running on Windows' own basic display driver (display.inf: a
 //          card with no driver of its maker's, as on most cloud machines), since Windows
-//          translates their names; that is asked of WMI once, with a time limit
+//          translates their names; that is asked of WMI once, with a time limit. With it, for
+//          telling several GPUs apart, by the adapter's LUID: each one's busiest engine; its own
+//          memory in use, from the "GPU Adapter Memory" counters; and what the registry says of
+//          each adapter (HKLM\SOFTWARE\Microsoft\DirectX: its name, its maker and the memory it
+//          has). The last two are extras: where one cannot be read, the rest is answered
 //   bat    the power line, the battery's charge and flags, and the seconds it has left
 //          (System.Windows.Forms.SystemInformation.PowerStatus)
 //   temp   the hottest ACPI thermal zone, in kelvin, from the "Thermal Zone Information"
@@ -200,11 +204,32 @@ function FmGpu {
   $global:fmGpu = $keep
   if ($null -eq $old -or $seen -eq 0) { return $null }
   $best = [double]0
+  $use = @{}
   foreach ($e in $sums.GetEnumerator()) {
     if ($e.Value -gt $best) { $best = $e.Value }
+    $l = $e.Key.Split(' ')[0]
+    if (-not $use.ContainsKey($l) -or $e.Value -gt $use[$l]) { $use[$l] = $e.Value }
   }
   if ($best -gt 100) { $best = [double]100 }
-  FmJson @{ p = $best }
+  $mem = @{}
+  try {
+    $all = (New-Object System.Diagnostics.PerformanceCounterCategory('GPU Adapter Memory')).ReadCategory()['dedicated usage']
+    foreach ($e in $all.GetEnumerator()) {
+      if ($e.Value.InstanceName -match 'luid_(0x[0-9a-f]+_0x[0-9a-f]+)_phys_') { $mem[$Matches[1]] = [long]$mem[$Matches[1]] + $e.Value.RawValue }
+    }
+  } catch { }
+  $cards = New-Object System.Collections.ArrayList
+  try {
+    $root = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\DirectX')
+    foreach ($n in $root.GetSubKeyNames()) {
+      $key = $root.OpenSubKey($n)
+      $l = $key.GetValue('AdapterLuid')
+      if ($null -ne $l) { [void]$cards.Add(@{ l = $l.ToString('x'); n = [string]$key.GetValue('Description'); v = $key.GetValue('VendorId'); t = $key.GetValue('DedicatedVideoMemory') }) }
+      $key.Close()
+    }
+    $root.Close()
+  } catch { }
+  FmJson @{ p = $best; u = $use; m = $mem; c = @($cards) }
 }
 
 function FmMem {

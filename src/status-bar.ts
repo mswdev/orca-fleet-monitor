@@ -68,11 +68,12 @@ function levelText(m: MachineState): string {
   return why.length > 0 ? t('status.levelWhy', { level, why: joinReasons(why) }) : level
 }
 
-/** Whether memory alone sets the machine's level, so the status bar says what is wrong. */
-function memoryCause(m: MachineState): boolean {
-  const { level, cpu, memory } = m.health
-  if (level === 'unknown' || memory !== level) return false
-  return !(cpu !== null && rank(cpu) >= rank(level))
+/** How the status bar names the machine: with what is wrong, where memory or a disk alone sets its
+ *  level. */
+function namedKey(m: MachineState): string {
+  const { level, cpu, memory, disk } = m.health
+  if (cpu === level || (memory === level && disk === level)) return 'status.named'
+  return memory === level ? 'status.namedMemory' : disk === level ? 'status.namedDisk' : 'status.named'
 }
 
 export function statusBarView(all: readonly MachineState[], options: StatusBarOptions = {}): StatusBarView {
@@ -90,7 +91,7 @@ export function statusBarView(all: readonly MachineState[], options: StatusBarOp
     text = t('status.named', { name: clip(lost.name, 24), what: lostWords(lost) })
     tone = 'danger'
   } else if (worst && rank(level) > rank('ok')) {
-    text = t(memoryCause(worst) ? 'status.namedMemory' : 'status.named', { name: clip(worst.name, 24), what: t(`level.${level}`) })
+    text = t(namedKey(worst), { name: clip(worst.name, 24), what: t(`level.${level}`) })
     tone = level === 'critical' ? 'danger' : level === 'strained' ? 'warning' : 'accent'
   } else {
     text = t('status.allOk', { count: online.length })

@@ -5,12 +5,19 @@
 //             goes out of (`route -n get default`, about once a minute): bytes in and out per
 //             second from the interface's cumulative 64-bit counters
 //   disk      `statfs` of the main volume about once a minute (no child process): the APFS
-//             container's size, and used = size − available, as `df` counts available; `mount`
-//             about once a minute, and `statfs` of each local volume it lists that Finder shows;
+//             container's size, and used = size − available; `mount` about once a minute, and
+//             `statfs` of each local volume it lists that Finder shows; with them, in one
+//             `osascript -l JavaScript` (MAC_FREE_SCRIPT), the space Finder calls available on
+//             each, which counts what macOS clears by itself when it is needed (purgeable), as
+//             `df` does not: about 40 ms on an M1 Max; on a Mac with more than its start-up
+//             disk, `ioreg -r -d 1 -c AppleAPFSVolume`: which are Time Machine's, by their role;
 //             `ioreg -r -d 1 -c IOBlockStorageDriver` about every 20 s: bytes read and written
 //             per second, summed over every disk, as Activity Monitor's Disk tab sums them
-//   GPU       `ioreg -r -d 1 -c IOAccelerator` about every 30 s: "Device Utilization %", the
-//             busiest GPU when there are several
+//   GPU       `ioreg -r -d 1 -c IOAccelerator` about every 30 s: each GPU's "Device Utilization
+//             %", model, cores and memory in use; and on Apple silicon, about once a minute, its
+//             energy counter and the time it spent at each clock, from IOReport through
+//             `osascript -l JavaScript` (MAC_GPU_SCRIPT): its mean power and clock between two
+//             runs. About 55 ms on an M1 Max (160 for the first)
 //   battery   `pmset -g batt` about once a minute: power source, charge, state, time remaining
 //   temp      the SMC about every 30 s, through `osascript -l JavaScript` (MAC_TEMP_SCRIPT): the
 //             hottest CPU core and GPU sensor, from the keys this Mac's chip has (SMC_KEYS),
@@ -27,8 +34,9 @@ import { statfsSync } from 'node:fs'
 import { cpus } from 'node:os'
 import { performance } from 'node:perf_hooks'
 import { createRunBounded, type ExecFile } from './mac-memory.ts'
+import { MAX_VOLUMES } from '../panel/disks.mjs'
 import { readdir, readlink, statfs as statfsAsync } from 'node:fs/promises'
-import type { BatteryReading, DiskReading, GpuReading, MacSystem, NetReading, TempReading, VolumeReading } from './model.ts'
+import type { BatteryReading, DiskReading, GpuDevice, GpuReading, MacSystem, NetReading, TempReading, VolumeReading } from './model.ts'
 
 export const NETSTAT_PATH = '/usr/sbin/netstat'
 export const ROUTE_PATH = '/sbin/route'
@@ -53,6 +61,7 @@ export const SYSTEM_CADENCE = {
   routeMs: 60_000,
   diskIoMs: 20_000,
   gpuMs: 30_000,
+  gpuPowerMs: 60_000,
   tempMs: 30_000,
   batteryMs: 60_000,
   spaceMs: 60_000
@@ -61,6 +70,7 @@ export const SYSTEM_MAX_AGE = {
   netMs: 12_000,
   diskIoMs: 50_000,
   gpuMs: 70_000,
+  gpuPowerMs: 130_000,
   tempMs: 70_000,
   batteryMs: 180_000,
   spaceMs: 180_000
@@ -124,6 +134,9 @@ export function parseNetstat(text: unknown, iface: string): { rx: number; tx: nu
   return null
 }
 
+/** The line `ioreg` starts each object with: its class and its registry id. */
+const IOREG_OBJECT = /\+-o .*<class [A-Za-z0-9_]+, id (0x[0-9a-f]{1,16})\b/
+
 /** Cumulative bytes read and written per block storage driver, keyed by its registry id, from
  *  `ioreg -r -d 1 -c IOBlockStorageDriver`. A driver without readable statistics is left out. */
 export function parseDiskStats(text: unknown): Map<string, { read: number; write: number }> | null {
@@ -131,7 +144,7 @@ export function parseDiskStats(text: unknown): Map<string, { read: number; write
   const out = new Map<string, { read: number; write: number }>()
   let id: string | null = null
   for (const line of text.split('\n')) {
-    const object = /\+-o .*<class [A-Za-z0-9_]+, id (0x[0-9a-f]{1,16})\b/.exec(line)
+    const object = IOREG_OBJECT.exec(line)
     if (object) {
       id = object[1]!
       continue
@@ -147,18 +160,132 @@ export function parseDiskStats(text: unknown): Map<string, { read: number; write
   return out
 }
 
-/** The busiest GPU's "Device Utilization %" from `ioreg -r -d 1 -c IOAccelerator`, or null when
- *  no accelerator reports one (some Intel GPUs, virtual machines). */
-export function parseGpu(text: unknown): number | null {
-  if (typeof text !== 'string' || text.length > IOREG_MAX_BYTES) return null
-  let best: number | null = null
-  for (const line of text.split('\n')) {
-    if (!/^\s*"PerformanceStatistics" = \{/.test(line)) continue
-    const match = /"Device Utilization %"=(\d{1,3})\b/.exec(line)
-    const value = match ? Number(match[1]) : Number.NaN
-    if (value >= 0 && value <= 100) best = best === null ? value : Math.max(best, value)
+/** The most GPUs read and carried for one machine, and the longest name kept for one. */
+export const MAX_GPUS = 16
+export const GPU_NAME_MAX = 48
+/** A GPU with less memory of its own than this is one built into the CPU, whose own is a small
+ *  slice of the computer's that is always full: what it uses of the rest is not in the figure, so
+ *  neither is shown. */
+export const GPU_MEMORY_MIN_BYTES = 2 ** 30
+
+/** A GPU's id as Fleet Monitor writes one: `0000:01:00.0`, `0x1c2f3`. It starts with a digit, so no
+ *  id is ever the name of something every object has (`constructor`). */
+export function isGpuId(id: unknown): id is string {
+  return typeof id === 'string' && /^\d[0-9a-z:.]{0,31}$/.test(id)
+}
+
+/** The GPU `id` with what is known of it, the rest null. */
+export function gpuDevice(id: string, known: Partial<GpuDevice> = {}): GpuDevice {
+  const none = { name: null, percent: null, memUsedBytes: null, memTotalBytes: null, tempC: null, powerW: null, powerLimitW: null, clockMhz: null, cores: null }
+  return { ...none, ...known, id }
+}
+
+/** A GPU's own memory, both figures or neither: none for a GPU built into the CPU
+ *  (GPU_MEMORY_MIN_BYTES), or for figures that do not fit each other. */
+export function gpuMemory(used: number | null, total: number | null): Pick<GpuDevice, 'memUsedBytes' | 'memTotalBytes'> {
+  const fits = used !== null && total !== null && total >= GPU_MEMORY_MIN_BYTES && used >= 0 && used <= total
+  return fits ? { memUsedBytes: used, memTotalBytes: total } : { memUsedBytes: null, memTotalBytes: null }
+}
+
+/** Whether anything is known of a GPU besides which one it is. */
+export function gpuKnown(gpu: GpuDevice): boolean {
+  return [gpu.percent, gpu.memUsedBytes, gpu.tempC, gpu.powerW, gpu.clockMhz].some((value) => value !== null)
+}
+
+/** The highest figure there is; null for none. */
+export function highest(values: readonly (number | null)[]): number | null {
+  const known = values.filter((v) => v !== null)
+  return known.length > 0 ? Math.max(...known) : null
+}
+
+/** Each GPU in `ioreg -r -d 1 -c IOAccelerator`: its registry id, and of its properties "model",
+ *  "gpu-core-count" (Apple silicon) and, from "PerformanceStatistics", how busy it is and the
+ *  memory it has in use. One that says neither is left out (some Intel GPUs, virtual machines). */
+export function parseGpus(text: unknown): GpuDevice[] {
+  if (typeof text !== 'string' || text.length > IOREG_MAX_BYTES) return []
+  const out: GpuDevice[] = []
+  let gpu: GpuDevice | null = null
+  const figure = (line: string, pattern: RegExp, max: number): number | null => {
+    const value = Number(pattern.exec(line)?.[1] ?? Number.NaN)
+    return value <= max ? value : null
   }
-  return best
+  for (const line of text.split('\n')) {
+    const object = IOREG_OBJECT.exec(line)
+    if (object) {
+      gpu = gpuDevice(object[1]!)
+      out.push(gpu)
+    } else if (!gpu) continue
+    else if (/^\s*"PerformanceStatistics" = \{/.test(line)) {
+      gpu.percent = figure(line, /"Device Utilization %"=(\d{1,3})\b/, 100)
+      gpu.memUsedBytes = figure(line, /"In use system memory"=(\d{1,15})\b/, 2 ** 48)
+    } else if (/^\s*"gpu-core-count" = /.test(line)) gpu.cores = figure(line, /= (\d{1,4})\s*$/, 1_024)
+    else gpu.name = /^\s*"model" = <?"([^"]{1,128})"/.exec(line)?.[1]?.slice(0, GPU_NAME_MAX) ?? gpu.name
+  }
+  return out.filter(gpuKnown).slice(0, MAX_GPUS)
+}
+
+/** What MAC_GPU_SCRIPT read at one moment: seconds since the Mac started, the energy the GPU has used
+ *  since then, in joules, and how long it has spent in each state, by its name. The first answer
+ *  also has the channels to ask for next time, and the clock of each state, P1 first, in MHz. */
+export type GpuCounters = { t: number; joules: number | null; states: Map<string, number>; channels: string | null; clocks: number[] | null }
+
+const JOULES: ReadonlyMap<unknown, number> = new Map([['mJ', 1e-3], ['uJ', 1e-6], ['nJ', 1e-9]])
+
+/** MAC_GPU_SCRIPT's answer: `{ t, e, u, s, c, f }`, or null when it has no counters. */
+export function parseGpuCounters(text: unknown): GpuCounters | null {
+  if (typeof text !== 'string' || text.length > MAX_OUTPUT_BYTES) return null
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const { t, e, u, s, c, f } = raw as Record<string, unknown>
+  const count = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0
+  const unit = JOULES.get(u)
+  const joules = count(e) && unit !== undefined ? e * unit : null
+  const states = new Map<string, number>()
+  for (const row of Array.isArray(s) ? s : []) if (Array.isArray(row) && typeof row[0] === 'string' && count(row[1])) states.set(row[0], row[1])
+  if (!count(t) || (joules === null && states.size === 0)) return null
+  return { t, joules, states, channels: typeof c === 'string' && /^[A-Za-z0-9+/=]{1,16384}$/.test(c) ? c : null, clocks: typeof f === 'string' ? parseGpuClocks(f) : null }
+}
+
+/** The GPU's clocks in MHz from its "perf-states" property, in base64: pairs of 32-bit numbers, a
+ *  frequency in hertz and a voltage. The first pair is the GPU off, at 0; then one for each state
+ *  it has, slowest first; then the same again for each further die, which are not read. */
+export function parseGpuClocks(base64: string): number[] {
+  const bytes = Buffer.from(base64, 'base64')
+  const out: number[] = []
+  for (let at = 8; at + 8 <= bytes.length; at += 8) {
+    const mhz = Math.round(bytes.readUInt32LE(at) / 1e6)
+    if (mhz <= (out.at(-1) ?? 0)) break
+    out.push(mhz)
+  }
+  return out
+}
+
+/**
+ * The GPU's mean power between two readings of its counters, and its mean clock over the time it
+ * was on. Each null when it cannot be told: a counter that went back; for the clock, a GPU that was
+ * off throughout, or a state whose clock is not known. Both null over a time too short to measure,
+ * or longer than a reading may be old.
+ */
+export function gpuPowerBetween(before: GpuCounters, now: GpuCounters, clocks: readonly number[]): { powerW: number | null; clockMhz: number | null } {
+  const seconds = now.t - before.t
+  if (!(seconds >= 1 && seconds * 1_000 <= SYSTEM_MAX_AGE.gpuPowerMs)) return { powerW: null, clockMhz: null }
+  const joules = now.joules !== null && before.joules !== null ? now.joules - before.joules : -1
+  let on = 0
+  let weighted = 0
+  for (const [state, total] of now.states) {
+    const spent = total - (before.states.get(state) ?? 0)
+    if (state === 'OFF' || spent === 0) continue
+    // NaN, which no comparison below lets through, for a state with no known clock.
+    weighted += spent * (spent > 0 ? (clocks[Number(/^P(\d{1,2})$/.exec(state)?.[1]) - 1] ?? Number.NaN) : Number.NaN)
+    on += spent
+  }
+  const clock = weighted / on
+  return { powerW: joules >= 0 ? Math.round((joules / seconds) * 10) / 10 : null, clockMhz: clock > 0 ? Math.round(clock) : null }
 }
 
 /** The lowest and highest temperature kept, in °C, on every platform: a sensor that reads 0 is
@@ -366,6 +493,62 @@ $.IOServiceClose(conn);
 return JSON.stringify(out);
 }`
 
+/**
+ * Reads an Apple silicon GPU's energy counter and the time it has spent in each state, without
+ * privileges, from the IOReport library (which is not a public API: where a macOS does not have it,
+ * the script fails and there is no power or clock). Its argument is the channels to read, as
+ * its first answer gave them (`c`): finding them takes two thirds of the time. The first answer also
+ * has the GPU's clocks (`f`, parseGpuClocks), from its own node in the registry.
+ */
+export const MAC_GPU_SCRIPT = `function run(argv) {
+ObjC.import('Foundation'); ObjC.import('IOKit');
+$.NSBundle.bundleWithPath('/usr/lib/libIOReport.dylib');
+ObjC.bindFunction('IOReportCopyChannelsInGroup', ['id', ['id', 'id', 'unsigned long long', 'unsigned long long', 'unsigned long long']]);
+ObjC.bindFunction('IOReportCreateSubscription', ['void *', ['void *', 'id', 'void **', 'unsigned long long', 'void *']]);
+ObjC.bindFunction('IOReportCreateSamples', ['id', ['void *', 'id', 'void *']]);
+ObjC.bindFunction('IOReportChannelGetChannelName', ['id', ['id']]);
+ObjC.bindFunction('IOReportChannelGetUnitLabel', ['id', ['id']]);
+ObjC.bindFunction('IOReportSimpleGetIntegerValue', ['long long', ['id', 'int']]);
+ObjC.bindFunction('IOReportStateGetCount', ['int', ['id']]);
+ObjC.bindFunction('IOReportStateGetNameForIndex', ['id', ['id', 'int']]);
+ObjC.bindFunction('IOReportStateGetResidency', ['long long', ['id', 'int']]);
+ObjC.bindFunction('IOServiceNameMatching', ['id', ['char *']]);
+ObjC.bindFunction('IOServiceGetMatchingService', ['unsigned int', ['unsigned int', 'id']]);
+ObjC.bindFunction('IORegistryEntryCreateCFProperty', ['id', ['unsigned int', 'id', 'void *', 'unsigned int']]);
+var out = {};
+function name(channel) { return ObjC.unwrap($.IOReportChannelGetChannelName(channel)); }
+function base64(data) { return ObjC.unwrap(data.base64EncodedStringWithOptions(0)); }
+function find(group, wanted, into) {
+  var all = $.IOReportCopyChannelsInGroup($(group), undefined, 0, 0, 0);
+  if (!all || all.isNil()) return;
+  var list = all.objectForKey('IOReportChannels');
+  for (var i = 0; i < list.count; i++) if (name(list.objectAtIndex(i)) === wanted) into.addObject(list.objectAtIndex(i));
+}
+var channels = $.NSMutableArray.array;
+if (argv[0]) {
+  channels = $.NSPropertyListSerialization.propertyListWithDataOptionsFormatError($.NSData.alloc.initWithBase64EncodedStringOptions($(argv[0]), 0), 0, null, null).mutableCopy;
+} else {
+  find('Energy Model', 'GPU Energy', channels);
+  find('GPU Stats', 'GPUPH', channels);
+  out.c = base64($.NSPropertyListSerialization.dataWithPropertyListFormatOptionsError(channels, 200, 0, null));
+  var node = $.IOServiceGetMatchingService(0, $.IOServiceNameMatching('sgx'));
+  var clocks = node ? $.IORegistryEntryCreateCFProperty(node, $('perf-states'), null, 0) : null;
+  if (clocks && !clocks.isNil()) out.f = base64(clocks);
+}
+if (channels.count === 0) return '{}';
+var wanted = $.NSMutableDictionary.dictionary;
+wanted.setObjectForKey(channels, 'IOReportChannels');
+var sample = $.IOReportCreateSamples($.IOReportCreateSubscription(null, wanted, Ref(), 0, null), wanted, null).objectForKey('IOReportChannels');
+out.t = $.NSProcessInfo.processInfo.systemUptime;
+for (var j = 0; j < sample.count; j++) {
+  var c = sample.objectAtIndex(j);
+  if (name(c) === 'GPU Energy') { out.e = Number($.IOReportSimpleGetIntegerValue(c, 0)); out.u = ObjC.unwrap($.IOReportChannelGetUnitLabel(c)).trim(); continue; }
+  out.s = [];
+  for (var k = 0; k < $.IOReportStateGetCount(c); k++) out.s.push([ObjC.unwrap($.IOReportStateGetNameForIndex(c, k)), Number($.IOReportStateGetResidency(c, k))]);
+}
+return JSON.stringify(out);
+}`
+
 const STATE_OF: Record<string, BatteryReading['state']> = {
   charging: 'charging',
   'finishing charge': 'charging',
@@ -429,8 +612,38 @@ export function diskSpaceOf(s: { bsize: number; blocks: number; bavail: number }
   return Number.isSafeInteger(total) ? { total, used } : null
 }
 
+/**
+ * The space available on the volume at each path it is given, as Finder shows it: free, and what
+ * macOS clears by itself when it is needed (purgeable: caches, local snapshots, iCloud's copies).
+ * Prints a JSON list, 0 where macOS does not say (as for some external disks).
+ */
+export const MAC_FREE_SCRIPT = `function run(argv) {
+ObjC.import('Foundation');
+var key = 'NSURLVolumeAvailableCapacityForImportantUsageKey';
+return JSON.stringify(argv.map(function (path) {
+  var values = $.NSURL.fileURLWithPath(path).resourceValuesForKeysError($([key]), null);
+  return values.isNil() ? 0 : Number(ObjC.unwrap(values.objectForKey(key))) || 0;
+}));
+}`
+
+/** MAC_FREE_SCRIPT's answer for `paths`: the bytes available at each it says anything for. */
+export function parseMacFree(text: unknown, paths: readonly string[]): Map<string, number> {
+  const out = new Map<string, number>()
+  let list: unknown = null
+  try {
+    list = JSON.parse(String(text))
+  } catch {
+    // no answer
+  }
+  if (!Array.isArray(list) || list.length !== paths.length) return out
+  paths.forEach((path, i) => {
+    if (Number.isSafeInteger(list[i]) && list[i] > 0) out.set(path, list[i])
+  })
+  return out
+}
+
 /** The most volumes read and carried for one machine, and the longest name kept for one. */
-export const MAX_VOLUMES = 8
+export { MAX_VOLUMES }
 export const VOLUME_NAME_MAX = 40
 
 /** One volume's reading from its statfs figures, or null for figures out of shape. */
@@ -441,8 +654,8 @@ export function volumeOf(name: string, s: { bsize: number; blocks: number; bavai
 }
 
 /** A place to read a disk's space at: where it is mounted, and its name; on Linux, the ZFS pool
- *  it is (whose space `zfs list` gives). */
-export type VolumePlace = { path: string; name: string; main?: boolean; pool?: string }
+ *  it is (whose space `zfs list` gives); on a Mac, whether it is a Time Machine disk. */
+export type VolumePlace = { path: string; name: string; main?: boolean; pool?: string; backup?: boolean }
 /** statfs that does not hold the worker while a disk answers (fs.promises.statfs). */
 export type StatFsAsync = (path: string) => Promise<{ bsize: number; blocks: number; bavail: number } | null>
 
@@ -512,7 +725,7 @@ export async function readVolumes(
       if (!got.done) slow.add(place.path)
       try {
         const v = got.done ? volumeOf(place.name, got.value, place.main === true) : null
-        if (v) out.push(v)
+        if (v) out.push(place.backup ? { ...v, backup: true } : v)
       } catch {
         // Figures out of shape: left out.
       }
@@ -544,15 +757,26 @@ function macDiskOf(mount: { device: string; options: string[] }): string {
   return apfs ? apfs[1]! : mount.device
 }
 
+/** The APFS containers ("disk5") Time Machine backs up to, from `ioreg -r -d 1 -c AppleAPFSVolume`:
+ *  those with a volume whose role is Backup. */
+export function parseBackupDisks(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const volume of text.split('+-o ')) {
+    const disk = /^\s*"BSD Name" = "(disk\d+)s\d+"/m.exec(volume)
+    if (disk && /^\s*"Role" = \([^)]*"Backup"/m.test(volume)) out.add(disk[1]!)
+  }
+  return out
+}
+
 /**
  * Which of a Mac's mounts are disks a person thinks of as its own: the start-up disk (its Data
  * volume, named `mainName`, "Macintosh HD"), then each local volume under /Volumes that Finder
  * shows (not `nobrowse`) and can be written to (not `read-only`: a mounted installer image, a
  * recovery volume). APFS volumes in one container share its space, so they are one disk, named
  * after them all ("Media · Scratch") and read once; one in the start-up disk's container joins it.
- * Network shares are not `local`, so a stale one is never asked about.
+ * Network shares are not `local`, so a stale one is never asked about. `backups`: parseBackupDisks.
  */
-export function macVolumePlaces(mounts: readonly { device?: string; path: string; options: string[] }[], mainName: string | null): VolumePlace[] {
+export function macVolumePlaces(mounts: readonly { device?: string; path: string; options: string[] }[], mainName: string | null, backups: ReadonlySet<string> = new Set()): VolumePlace[] {
   const groups = new Map<string, { path: string; names: string[]; main: boolean }>()
   const disk = (m: { device?: string; path: string; options: string[] }) => macDiskOf({ device: m.device ?? m.path, options: m.options })
   const data = mounts.find((m) => m.path === SPACE_PATHS[0]) ?? mounts.find((m) => m.path === '/')
@@ -567,7 +791,7 @@ export function macVolumePlaces(mounts: readonly { device?: string; path: string
     if (group) group.names.push(name)
     else groups.set(key, { path: m.path, names: [name], main: false })
   }
-  return [...groups.values()].map((g) => ({ path: g.path, name: g.names.join(' · '), ...(g.main ? { main: true } : {}) }))
+  return [...groups].map(([key, g]) => ({ path: g.path, name: g.names.join(' · '), ...(g.main ? { main: true } : backups.has(key) ? { backup: true } : {}) }))
 }
 
 /** The start-up disk's name as Finder shows it: the entry in /Volumes that links to `/`. */
@@ -613,7 +837,7 @@ export type HeldSystem = {
   space: Held<{ total: number; used: number }> | null
   /** Every local volume, where the platform's reader lists them. */
   volumes?: Held<VolumeReading[]> | null
-  gpu: Held<number> | null
+  gpu: Held<GpuReading> | null
   battery: Held<BatteryReading> | null
   /** CPU and GPU temperature, where the platform's reader reads them. */
   temp?: Held<TempReading> | null
@@ -649,7 +873,7 @@ export function systemSnapshot(held: HeldSystem, now: number): MacSystem {
     }
   }
   const gpuAge = age(held.gpu, SYSTEM_MAX_AGE.gpuMs)
-  const gpu: GpuReading | null = held.gpu && gpuAge !== null ? withAge({ percent: held.gpu.value }, gpuAge, 'ageMs') : null
+  const gpu = held.gpu && gpuAge !== null ? withAge(held.gpu.value, gpuAge, 'ageMs') : null
   const batteryAge = age(held.battery, SYSTEM_MAX_AGE.batteryMs)
   const battery = held.battery && batteryAge !== null ? withAge(held.battery.value, batteryAge, 'ageMs') : null
   const tempAge = age(held.temp ?? null, SYSTEM_MAX_AGE.tempMs)
@@ -676,6 +900,9 @@ export function heldTemp(sensors: Held<TempReading> | null, nvidia: Held<number 
   return { value: { cpuC, gpuC, ...(cpuC !== null && s?.value.cpuZone ? { cpuZone: true as const } : {}) }, at: Math.min(...from) }
 }
 
+/** Whether a GPU is Apple silicon's, the only kind that says how many cores it has. */
+const isAppleGpu = (gpu: GpuDevice): boolean => gpu.cores !== null
+
 /** Whether a part last tried at `triedAt` is due again (also when the clock went back). */
 export function due(triedAt: number, now: number, interval: number): boolean {
   return now - triedAt >= interval || now < triedAt
@@ -701,8 +928,16 @@ export class MacSystemReader {
   private diskCounters: { byId: Map<string, { read: number; write: number }>; at: number } | null = null
   private diskIo: Held<{ read: number; write: number }> | null = null
   private diskIoTriedAt = Number.NEGATIVE_INFINITY
-  private gpu: Held<number> | null = null
+  private gpu: Held<GpuReading> | null = null
   private gpuTriedAt = Number.NEGATIVE_INFINITY
+  /** The GPU's counters as last read, what the first reading said of them, and what the last two
+   *  make; and runs in a row that gave none. */
+  private gpuCounters: GpuCounters | null = null
+  private gpuChannels: string | null = null
+  private gpuClocks: number[] = []
+  private gpuPower: Held<{ powerW: number | null; clockMhz: number | null }> | null = null
+  private gpuPowerTriedAt = Number.NEGATIVE_INFINITY
+  private gpuPowerFailures = 0
   private battery: Held<BatteryReading> | null = null
   private batteryTriedAt = Number.NEGATIVE_INFINITY
   private temp: Held<TempReading> | null = null
@@ -714,9 +949,12 @@ export class MacSystemReader {
   private tempMisses = 0
   private tempFailures = 0
   private space: Held<{ total: number; used: number }> | null = null
-  private spaceTriedAt = Number.NEGATIVE_INFINITY
   private volumes: Held<VolumeReading[]> | null = null
-  private volumesTriedAt = Number.NEGATIVE_INFINITY
+  private disksTriedAt = Number.NEGATIVE_INFINITY
+  /** The bytes Finder last called available, by path. */
+  private readonly free = new Map<string, Held<number>>()
+  /** The disks Time Machine backs up to, as last read. */
+  private backups = new Set<string>()
   private readonly volumeName: () => Promise<string | null> | string | null
   private readonly statfsVolume: StatFsAsync
   private readonly volumesPending = new Set<string>()
@@ -762,7 +1000,16 @@ export class MacSystemReader {
   /** What is known now: each part with its age, or null where there is nothing young enough. */
   snapshot(): MacSystem | null {
     if (this.platform !== 'darwin') return null
-    return systemSnapshot({ net: this.net, diskIo: this.diskIo, space: this.space, volumes: this.volumes, gpu: this.gpu, battery: this.battery, temp: this.temp }, this.mono())
+    const now = this.mono()
+    return systemSnapshot({ net: this.net, diskIo: this.diskIo, space: this.space, volumes: this.volumes, gpu: this.heldGpu(now), battery: this.battery, temp: this.temp }, now)
+  }
+
+  /** The GPUs, the Apple silicon one with its power and clock while they are young enough. */
+  private heldGpu(now: number): Held<GpuReading> | null {
+    const power = this.gpuPower
+    if (!this.gpu || !power || now - power.at > SYSTEM_MAX_AGE.gpuPowerMs) return this.gpu
+    const { value, at } = this.gpu
+    return { value: { ...value, devices: value.devices?.map((d) => (isAppleGpu(d) ? { ...d, ...power.value } : d)) }, at }
   }
 
   private async readDue(): Promise<void> {
@@ -776,11 +1023,12 @@ export class MacSystemReader {
     }
     if (heavy && due(this.diskIoTriedAt, now, SYSTEM_CADENCE.diskIoMs)) jobs.push(this.readDiskIo(now))
     if (heavy && due(this.gpuTriedAt, now, SYSTEM_CADENCE.gpuMs)) jobs.push(this.readGpu(now))
+    const powerEvery = this.gpuPowerFailures >= TEMP_TRIES ? TEMP_RETRY_MS : SYSTEM_CADENCE.gpuPowerMs
+    if (heavy && this.gpu?.value.devices?.some(isAppleGpu) && due(this.gpuPowerTriedAt, now, powerEvery)) jobs.push(this.readGpuPower(now))
     const tempEvery = this.tempFailures >= TEMP_TRIES ? TEMP_RETRY_MS : SYSTEM_CADENCE.tempMs
     if (heavy && this.smcKeys && due(this.tempTriedAt, now, tempEvery)) jobs.push(this.readTemp(now, this.smcKeys))
     if (due(this.batteryTriedAt, now, SYSTEM_CADENCE.batteryMs)) jobs.push(this.readBattery(now))
-    if (due(this.spaceTriedAt, now, SYSTEM_CADENCE.spaceMs)) this.readSpace(now)
-    if (due(this.volumesTriedAt, now, SYSTEM_CADENCE.spaceMs)) jobs.push(this.readVolumes(now))
+    if (due(this.disksTriedAt, now, SYSTEM_CADENCE.spaceMs)) jobs.push(this.readDisks(now))
     await Promise.all(jobs)
   }
 
@@ -799,15 +1047,46 @@ export class MacSystemReader {
     }
   }
 
-  /** The volumes a person thinks of as this Mac's disks (macVolumePlaces), each with its space. */
-  private async readVolumes(now: number): Promise<void> {
-    this.volumesTriedAt = now
-    const [name, listed] = await Promise.all([this.mainVolumeName(), this.run(MOUNT_PATH, [])])
+  /** The start-up disk's space, and that of every volume a person thinks of as this Mac's disks. */
+  private async readDisks(now: number): Promise<void> {
+    this.disksTriedAt = now
+    const places = await this.volumePlaces()
+    await this.readFree([...SPACE_PATHS, ...(places ?? []).slice(0, MAX_VOLUMES).map((p) => p.path)])
+    const space = SPACE_PATHS.map((path) => diskSpaceOf(this.withFree(path, this.statfs(path)))).find((s) => s !== null)
+    if (space) this.space = { value: space, at: now }
     // Kept as it was only when the list could not be read: a disk taken out goes at once.
-    if (listed === null) return
-    const places = macVolumePlaces(parseMacMounts(listed), name)
-    const volumes = await readVolumes(places, this.statfsVolume, this.volumesPending, VOLUME_DEADLINE_MS, VOLUME_READS_MAX, this.volumesSlow)
+    if (places === null) return
+    const statfs: StatFsAsync = async (path) => this.withFree(path, await this.statfsVolume(path))
+    const volumes = await readVolumes(places, statfs, this.volumesPending, VOLUME_DEADLINE_MS, VOLUME_READS_MAX, this.volumesSlow)
     this.volumes = heldVolumes(places, volumes, this.volumes, now)
+  }
+
+  /** This Mac's disks (macVolumePlaces); null when they could not be listed. */
+  private async volumePlaces(): Promise<VolumePlace[] | null> {
+    const [name, listed] = await Promise.all([this.mainVolumeName(), this.run(MOUNT_PATH, [])])
+    if (listed === null) return null
+    const mounts = parseMacMounts(listed)
+    const places = macVolumePlaces(mounts, name)
+    if (places.length <= 1) return places
+    const text = await this.run(IOREG_PATH, ['-r', '-d', '1', '-w', '0', '-c', 'AppleAPFSVolume'], IOREG_MAX_BYTES)
+    if (text !== null) this.backups = parseBackupDisks(text)
+    return macVolumePlaces(mounts, name, this.backups)
+  }
+
+  /** What Finder calls available at each of `paths`. A disk that is slow to answer is not asked:
+   *  one run answers for them all, so it would hold up the others' answers. */
+  private async readFree(paths: readonly string[]): Promise<void> {
+    const asked = [...new Set(paths)].filter((path) => !this.volumesPending.has(path) && !this.volumesSlow.has(path))
+    const answer = await this.run(OSASCRIPT_PATH, ['-l', 'JavaScript', '-e', MAC_FREE_SCRIPT, ...asked])
+    for (const [path, value] of parseMacFree(answer, asked)) this.free.set(path, { value, at: this.mono() })
+  }
+
+  /** statfs' figures for `path` with the space Finder calls available there, unless that is less.
+   *  The last answer stands in for a missed one, so a disk near a limit does not cross it and back. */
+  private withFree(path: string, s: ReturnType<StatFs>): ReturnType<StatFs> {
+    const free = this.free.get(path)
+    if (!s || !free || this.mono() - free.at > SYSTEM_MAX_AGE.spaceMs) return s
+    return { ...s, bavail: Math.max(s.bavail, Math.min(s.blocks, Math.floor(free.value / s.bsize))) }
   }
 
   /** The start-up disk's name, off the worker's thread and within VOLUME_DEADLINE_MS; the last
@@ -897,24 +1176,28 @@ export class MacSystemReader {
 
   private async readGpu(now: number): Promise<void> {
     this.gpuTriedAt = now
-    const percent = parseGpu(await this.run(IOREG_PATH, ['-r', '-d', '1', '-w', '0', '-c', 'IOAccelerator'], IOREG_MAX_BYTES))
-    if (percent !== null) this.gpu = { value: percent, at: this.mono() }
+    const devices = parseGpus(await this.run(IOREG_PATH, ['-r', '-d', '1', '-w', '0', '-c', 'IOAccelerator'], IOREG_MAX_BYTES))
+    if (devices.length > 0) this.gpu = { value: { percent: highest(devices.map((d) => d.percent)), devices }, at: this.mono() }
+  }
+
+  /** The GPU's power and clock since the last run. */
+  private async readGpuPower(now: number): Promise<void> {
+    this.gpuPowerTriedAt = now
+    const before = this.gpuCounters
+    const counters = parseGpuCounters(await this.run(OSASCRIPT_PATH, ['-l', 'JavaScript', '-e', MAC_GPU_SCRIPT, ...(this.gpuChannels ? [this.gpuChannels] : [])]))
+    this.gpuCounters = counters
+    this.gpuPowerFailures = counters ? 0 : this.gpuPowerFailures + 1
+    // Found afresh after a run that gave nothing.
+    this.gpuChannels = counters ? (counters.channels ?? this.gpuChannels) : null
+    this.gpuClocks = counters?.clocks ?? this.gpuClocks
+    if (before && counters) this.gpuPower = { value: gpuPowerBetween(before, counters, this.gpuClocks), at: this.mono() }
+    // The first has none to compare with, so the second comes with the next reading, not a minute on.
+    else if (counters) this.gpuPowerTriedAt = Number.NEGATIVE_INFINITY
   }
 
   private async readBattery(now: number): Promise<void> {
     this.batteryTriedAt = now
     const battery = parsePmset(await this.run(PMSET_PATH, ['-g', 'batt']))
     if (battery) this.battery = { value: battery, at: this.mono() }
-  }
-
-  private readSpace(now: number): void {
-    this.spaceTriedAt = now
-    for (const path of SPACE_PATHS) {
-      const space = diskSpaceOf(this.statfs(path))
-      if (space) {
-        this.space = { value: space, at: now }
-        return
-      }
-    }
   }
 }

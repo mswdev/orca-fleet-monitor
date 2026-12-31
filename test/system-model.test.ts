@@ -6,7 +6,8 @@ import { PanelBridge, estimateCloneBytes } from '../src/bridge.ts'
 import { DEFAULT_HEALTH } from '../src/health.ts'
 import { coreColumns, downsample, HistoryRing, toColumns } from '../src/history.ts'
 import { beaconPoint, historyPointOf, mergeMachine, processAvailability, systemPointOf } from '../src/merge.ts'
-import type { MacSystem, MachineState } from '../src/model.ts'
+import { gpuDevice } from '../src/mac-system.ts'
+import type { HistoryPoint, MacSystem, MachineState } from '../src/model.ts'
 import { LocalSampler, type CpuInfo, type OsSource } from '../src/sampler.ts'
 import { localSample } from './helpers.ts'
 
@@ -26,6 +27,20 @@ describe('history', () => {
     const thin = downsample(toColumns([1, 2, 3].map((t) => ({ t, cpu: t, mem: t, gpu: t }))), 2)
     assert.deepEqual(thin.gpu, [1, 3])
     assert.deepEqual(Object.keys(coreColumns(cols)), ['t', 'cpu', 'mem'])
+  })
+
+  test('each GPU has its own column, by its id; one that goes leaves a gap', () => {
+    const point = (t: number, ...gpus: [string, number | null][]): HistoryPoint => ({ t, cpu: 1, mem: 2, ...systemPointOf({ ...SYSTEM, gpu: { percent: 90, devices: gpus.map(([id, percent]) => gpuDevice(id, { percent })) } }) })
+    const cols = toColumns([point(1, ['0x1', 10], ['0x2', 90.04]), point(2, ['0x1', 20]), point(3, ['0x1', null], ['0x2', 0])])
+    assert.deepEqual(cols.gpus, { '0x2': [90, null, 0], '0x1': [10, 20, null] })
+    assert.equal(cols.gpu, undefined, 'and not the busiest one, which would mix the two')
+    assert.deepEqual(downsample(cols, 2).gpus, { '0x2': [90, 0], '0x1': [10, null] })
+    assert.equal(coreColumns(cols).gpus, undefined)
+    assert.equal(toColumns([point(1, ['0x1', null])]).gpus, undefined, 'none says how busy it is')
+    // Ids that keep changing (a driver started again and again, or a hostile beacon).
+    const restless = toColumns(Array.from({ length: 100 }, (_, i) => point(i, [`0x${i}`, 5])))
+    assert.deepEqual(Object.keys(restless.gpus!).length, 16)
+    assert.ok(restless.gpus!['0x99'], 'those seen last')
   })
 
   test('a battery that is not there adds no battery column', () => {
@@ -90,6 +105,12 @@ describe('merge', () => {
     assert.deepEqual(processAvailability({ kind: 'local', status: 'online', platform: 'darwin' }, null), { state: 'full', reason: null, takenAt: null, largest: null, largestAt: null, memAgeMs: null })
   })
 
+  test('back-filled points carry each GPU, or the one figure of a machine before 1.7', () => {
+    const system: MacSystem = { ...SYSTEM, gpu: { percent: 40, devices: [gpuDevice('0000:01:00.0', { percent: 40 }), gpuDevice('0000:02:00.0', { percent: 7 })] } }
+    const r = decodeBeacon(encodeBeacon(localSample({ t: 10_000, platform: 'linux', system }), { run: 'r', seq: 1, intervalMs: 5_000 }))!
+    assert.deepEqual([beaconPoint(r, 1_000).gpus, beaconPoint(r, 1_000).gpu], [{ '0000:01:00.0': 40, '0000:02:00.0': 7 }, undefined])
+  })
+
   test('back-filled points carry the 1.2 fields', () => {
     const r = decodeBeacon(encodeBeacon(localSample({ t: 10_000, platform: 'darwin', system: SYSTEM }), { run: 'r', seq: 1, intervalMs: 5_000 }))!
     const point = beaconPoint(r, 1_000)
@@ -121,25 +142,28 @@ describe('the sampler', () => {
 describe('the bridge', () => {
   test('a snapshot too large sheds the 1.2 history columns before thinning the rest', () => {
     const ring = new HistoryRing()
-    for (let i = 0; i < 360; i += 1) ring.add({ t: 1_000_000 + i * 5_000, cpu: 50, mem: 40, rx: 1e6, tx: 1e6, dr: 1e6, dw: 1e6, gpu: 5, bat: 80 }, 1_000_000 + 360 * 5_000)
+    const gpus = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`0x${i}`, 50]))
+    for (let i = 0; i < 360; i += 1) ring.add({ t: 1_000_000 + i * 5_000, cpu: 50, mem: 40, rx: 1e6, tx: 1e6, dr: 1e6, dw: 1e6, gpu: 5, bat: 80, gpus }, 1_000_000 + 360 * 5_000)
     const state = merge({ id: 'local', kind: 'local', local: localSample({ platform: 'darwin' }) }) as MachineState
     const bridge = (max: number) =>
       new PanelBridge({ source: { entries: () => [{ state, history: ring }], mode: () => 'fast', intervalMs: () => 5_000 }, post: () => {}, now: () => 0, cli: () => ({ path: null, source: null, error: null }), setTimeout: () => null, clearTimeout: () => {}, snapshotMaxBytes: max })
     const whole = bridge(10_000_000).snapshot()
     assert.equal(whole.machines[0]!.history.gpu?.length, 360)
+    assert.equal(whole.machines[0]!.history.gpus?.['0x15']?.length, 360)
     const size = estimateCloneBytes(whole)
     const shed = bridge(size - 1).snapshot()
     assert.equal(shed.machines[0]!.history.gpu, undefined, 'the 1.2 columns went first')
+    assert.equal(shed.machines[0]!.history.gpus, undefined, "and the GPUs' with them")
     assert.equal(shed.machines[0]!.history.cpu.length, 360, 'the CPU history is whole')
   })
 })
 
 test('fleet.update posts carry the 1.2 history columns for their recent window', () => {
   const ring = new HistoryRing()
-  ring.add({ t: 99_000, cpu: 5, mem: 6, rx: 700, gpu: 9 }, 100_000)
+  ring.add({ t: 99_000, cpu: 5, mem: 6, rx: 700, gpu: 9, gpus: { '0x1': 9 } }, 100_000)
   const state = merge({ id: 'local', kind: 'local', local: localSample({ platform: 'darwin' }) }) as MachineState
   const posted: unknown[] = []
   const bridge = new PanelBridge({ source: { entries: () => [{ state, history: ring }], mode: () => 'fast', intervalMs: () => 5_000 }, post: (p) => posted.push(p), now: () => 100_000, cli: () => ({ path: null, source: null, error: null }), setTimeout: () => null, clearTimeout: () => {} })
   const update = bridge.flush()!
-  assert.deepEqual([update.appended.local?.rx, update.appended.local?.gpu], [[700], [9]])
+  assert.deepEqual([update.appended.local?.rx, update.appended.local?.gpu, update.appended.local?.gpus], [[700], [9], { '0x1': [9] }])
 })

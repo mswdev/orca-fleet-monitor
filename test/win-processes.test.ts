@@ -1,7 +1,7 @@
 // This Windows computer's processes (src/win-processes.ts): the answer's parser, the table and
 // the sampler, with invented answers from a fake PowerShell host and a fake clock.
 import { assert, describe, test } from 'orca/testing'
-import type { ProcessSource } from '../src/monitor.ts'
+import type { ProcessSource } from '../src/readings.ts'
 import { LIST_CACHE_MS, MAX_PROCESSES } from '../src/processes.ts'
 import { buildWindowsTable, EMPTY_LIMIT, parseProcAnswer, RETRY_BLOCKED_MS, startSeconds, TABLE_DEADLINE_MS, windowsProcessName, WindowsProcessSampler, type WindowsProcessReading } from '../src/win-processes.ts'
 import { FakeTime, flush } from './helpers.ts'

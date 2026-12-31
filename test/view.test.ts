@@ -2,9 +2,10 @@
 // which refuses and records any attempt to parse a string as markup. Every value is invented.
 import { afterEach, assert, beforeEach, describe, test } from 'orca/testing'
 import { externalOpener, type FleetReadyView, type FleetView } from '../panel/fleet-binding.mjs'
+import { createFoldStore, type ListStore } from '../panel/reorder.mjs'
 import { mountFleetView } from '../panel/view.mjs'
 import { DEFAULT_HEALTH } from '../src/health.ts'
-import type { MachineView } from '../src/model.ts'
+import type { GpuDevice, MachineView } from '../src/model.ts'
 import { installFakeDom, texts, type FakeDocument, type FakeElement } from './fake-dom.ts'
 
 const NOW = 1_800_000_000_000
@@ -75,15 +76,24 @@ afterEach(() => {
   dom.restore()
 })
 
-/** Mounts the view on a binding that always answers `view`; timers run only when told to. */
-function mount(view: FleetView, openExternal: ((url: string) => unknown) | null = null, star: (() => Promise<boolean>) | null = null) {
+/** Mounts the view on a binding that answers `view`, then whatever is pushed; timers run only when told to. */
+function mount(
+  view: FleetView,
+  openExternal: ((url: string) => unknown) | null = null,
+  star: (() => Promise<boolean>) | null = null,
+  ssh: (id: string, address: string, trust?: string) => Promise<boolean | null> = async () => null,
+  folds?: ListStore
+) {
   const timers: (() => void)[] = []
   const retries: string[] = []
+  let push: (v: FleetView) => void = () => {}
   const binding = {
     ...(star ? { star } : {}),
+    ssh,
     ready: Promise.resolve(),
     current: () => view,
     subscribe: (listener: (v: FleetView) => void) => {
+      push = listener
       listener(view)
       return () => {}
     },
@@ -104,13 +114,17 @@ function mount(view: FleetView, openExternal: ((url: string) => unknown) | null 
       timers.push(fn)
       return 0
     }) as unknown as typeof setTimeout,
-    openExternal
+    openExternal,
+    folds
   })
   const runTimers = () => {
     for (const fn of timers.splice(0)) fn()
   }
-  return { handle, root: dom.root, document: dom.document as FakeDocument, runTimers, retries }
+  return { handle, root: dom.root, document: dom.document as FakeDocument, runTimers, retries, push: (next: FleetView) => push(next) }
 }
+
+/** The machine page's parts, top to bottom, without what is only spoken. */
+const parts = (root: FakeElement) => $(root, '.fm-sections')!.childNodes.map((n) => (n as FakeElement).getAttribute('data-key')).filter((key) => key !== 'ssh-status')
 
 const $ = (root: FakeElement, selector: string): FakeElement | null => root.querySelector(selector)
 const text = (root: FakeElement): string => texts(root).join('')
@@ -123,7 +137,8 @@ describe('remote text is never parsed as markup', () => {
       name: XSS,
       host: { ...machine().host, cpuModel: XSS },
       workspaces: { byCpu: [{ id: `w${XSS}`, name: XSS, repo: XSS, cpu: 300, memory: 2 * GIB, sessions: 1 }], byMemory: [] },
-      health: { level: 'strained', reasons: [XSS], cpu: 'strained', memory: 'ok' }
+      health: { level: 'strained', reasons: [XSS], cpu: 'strained', memory: 'ok' },
+      system: { gpu: { percent: 5, devices: [{ id: XSS, name: XSS, percent: 5 }] } } as unknown as MachineView['system']
     })
     const offline = machine({ id: 'env-y', name: `${XSS} offline`, online: false, status: 'offline', error: XSS })
     const v = mount(viewOf([local(), hostile, offline, basic({ id: 'env-z', name: XSS })], { cli: { path: null, source: null, error: null, runError: XSS } }))
@@ -133,7 +148,7 @@ describe('remote text is never parsed as markup', () => {
       () => v.handle.show('env-y'),
       () => {
         v.handle.show('env-z')
-        $(v.root, '[data-action="install"]')!.click()
+        $(v.root, '[data-action="access"]')!.click()
       }
     ]
     for (const show of screens) {
@@ -196,12 +211,71 @@ describe('the overview', () => {
   })
 })
 
+describe('the main header', () => {
+  const at = (id: string, level: 'ok' | 'strained' | 'critical', over: Partial<MachineView> = {}) => machine({ id, name: id, health: { level, reasons: level === 'ok' ? [] : ['memory 97% ≥ 95%'], cpu: 'ok', memory: level }, ...over })
+  const summary = (...machines: MachineView[]) => {
+    const line = $(mount(viewOf([local(), ...machines])).root, '.fm-top .fm-summary')!
+    return [line.textContent, $(line, '.fm-elevated')?.getAttribute('data-health') ?? null]
+  }
+
+  test('how many machines are Strained or Critical, of the highest level there is; nothing below that', () => {
+    assert.deepEqual(summary(at('a', 'ok')), ['2 of 2 online', null])
+    assert.deepEqual(summary(at('a', 'strained'), at('b', 'strained'), at('c', 'ok')), ['4 of 4 online · 2 Strained', 'strained'])
+    assert.deepEqual(summary(at('a', 'strained'), at('b', 'critical')), ['3 of 3 online · 1 Critical', 'critical'])
+    const alone = mount(viewOf([local({ health: { level: 'critical', reasons: ['memory 97% ≥ 95%'], cpu: 'ok', memory: 'critical' } })]))
+    assert.equal($(alone.root, '.fm-top .fm-summary')?.textContent, 'Nothing paired yet', 'its one card is right there')
+    // One that stopped answering is counted at the level its card shows; one that is only offline is not.
+    const lost = { how: 'unanswered' as const, since: NOW, lastReadingAt: NOW, level: 'critical' as const, summary: 'memory 97%' }
+    const gone = { online: false, status: 'offline' as const }
+    assert.deepEqual(summary(at('a', 'ok', { ...gone, lost }), at('b', 'ok', gone)), ['1 of 3 online · 1 Critical', 'critical'])
+  })
+
+  test('its height is kept for what scrolls under it, on either screen and at any width', () => {
+    let resized = () => {}
+    let watched: unknown = null
+    const had = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = class {
+      constructor(fn: () => void) {
+        resized = fn
+      }
+      observe(el: unknown) {
+        watched = el
+      }
+      disconnect() {
+        watched = null
+      }
+    }
+    try {
+      const v = mount(viewOf([local(), at('a', 'strained')]))
+      assert.equal(watched === v.root, true)
+      v.document.layout = (el) => (el.getAttribute('class')?.startsWith('fm-top') ? { left: 0, top: 0, width: 300, height: el.getAttribute('class')!.includes('detail') ? 96 : 52 } : null)
+      const kept = () => (v.document.documentElement as unknown as { style: { getPropertyValue(name: string): string } }).style.getPropertyValue('--fm-top')
+      resized()
+      assert.equal(kept(), '52px')
+      v.handle.show('a')
+      resized()
+      assert.equal(kept(), '96px')
+      v.handle.dispose()
+      assert.equal(watched, null)
+    } finally {
+      ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = had
+    }
+  })
+})
+
 describe('a machine', () => {
-  test('its health reasons are shown under its name', () => {
-    const strained = machine({ health: { level: 'strained', reasons: ['CPU 88% ≥ 85%'], cpu: 'strained', memory: 'ok' } })
+  test('its health reasons are shown under its header, on both tabs, and are not part of what stays at the top', () => {
+    const system = { disk: { totalBytes: 1e12, usedBytes: 4e11, readBytesPerSec: 0, writeBytesPerSec: 0 } } as unknown as MachineView['system']
+    const strained = machine({ system, health: { level: 'strained', reasons: ['CPU 88% ≥ 85%'], cpu: 'strained', memory: 'ok' } })
     const v = mount(viewOf([local(), strained]))
     v.handle.show('env-a')
-    assert.equal($(v.root, '.fm-reasons')?.textContent, 'Strained: CPU 88% ≥ 85%')
+    for (const tab of ['overview', 'activity'] as const) {
+      v.handle.showTab(tab)
+      const line = $(v.root, '.fm-reasons')!
+      assert.equal(line.textContent, 'Strained: CPU 88% ≥ 85%')
+      assert.equal(line.parentNode === v.root, true)
+      assert.equal(v.root.childNodes.indexOf(line), 1, 'between the header and the sections')
+    }
     v.handle.show('local')
     assert.ok($(v.root, '.fm-reasons') === null, 'none for a machine that is fine')
   })
@@ -212,7 +286,8 @@ describe('a machine', () => {
     assert.equal($(card, '.fm-metric')?.getAttribute('data-tone'), 'ok', '97% estimated is not critical')
     assert.match(card.getAttribute('aria-label') ?? '', /estimated, not counted in health/)
     v.handle.show('env-a')
-    assert.match(text(v.root), /does not count towards health/)
+    assert.match(text(v.root), /so only memory counts towards this machine’s health/)
+    assert.equal($(v.root, '.fm-top .fm-summary')?.textContent, 'Updated 2s ago', 'its tag says Basic')
   })
 
   test('a machine without a load average has no estimate rather than 0%', () => {
@@ -250,7 +325,7 @@ describe('a machine', () => {
     const rows = (temp: unknown, over: Partial<FleetReadyView> = {}) => {
       const v = mount(viewOf([local(), machine({ system: system(temp) })], over))
       v.handle.show('env-a')
-      return $(v.root, '[data-key="facts:System"]')!
+      return $(v.root, '[data-key="system"]')!
     }
     const facts = (section: FakeElement) => section.querySelectorAll('.fm-fact').map((f) => [f.querySelector('dt')!.textContent, f.querySelector('dd')!.textContent])
     const names = (section: FakeElement) => facts(section).map(([k]) => k)
@@ -266,6 +341,92 @@ describe('a machine', () => {
     const off = rows({ cpuC: 53, gpuC: null, gpuOff: true })
     assert.deepEqual(facts(off).find(([k]) => k === 'GPU temperature'), ['GPU temperature', '–idle'])
     assert.equal(names(rows(undefined)).some((n) => /temperature|Thermal/.test(n!)), false, 'a machine that reports none has no rows')
+  })
+
+  test('Overview: a section for each GPU, last, with its use, its chart, its memory and what else it reports', () => {
+    const times = [NOW - 90_000, NOW - 30_000]
+    const blank = { name: null, percent: null, memUsedBytes: null, memTotalBytes: null, tempC: null, powerW: null, powerLimitW: null, clockMhz: null, cores: null }
+    const sections = (devices: Partial<GpuDevice>[], over: Partial<FleetReadyView> = {}) => {
+      const system = { net: null, disk: null, battery: null, gpu: { percent: 97, devices: devices.map((d, i) => ({ ...blank, id: `0000:0${i + 1}:00.0`, ...d })) }, temp: { cpuC: 60, gpuC: 84 } } as MachineView['system']
+      const v = mount(viewOf([local(), machine({ system, history: { t: times, cpu: [40, 40], mem: [25, 25], gpus: { '0000:01:00.0': [95, 97], '0000:02:00.0': [4, 0] } } })], over))
+      v.handle.show('env-a')
+      return { v, all: v.root.querySelectorAll('.fm-gpu') }
+    }
+    const facts = (section: FakeElement) => section.querySelectorAll('.fm-fact').map((f) => [f.querySelector('dt')!.textContent, f.querySelector('dd')!.textContent])
+    const card = { name: 'NVIDIA RTX A6000', memTotalBytes: 48 * GIB, powerLimitW: 300 }
+    const two = sections([{ ...card, percent: 97, memUsedBytes: 46.1 * GIB, tempC: 84, powerW: 296.4 }, { ...card, percent: 0, memUsedBytes: 0.4 * GIB, tempC: 38, powerW: 9.64 }])
+    assert.deepEqual(parts(two.v.root), ['cpu', 'memory', 'system', 'gpu:0000:01:00.0', 'gpu:0000:02:00.0'])
+    const [first, second] = two.all as [FakeElement, FakeElement]
+    assert.deepEqual(two.all.map((s) => [$(s, 'h2')?.textContent, $(s, '.fm-big')?.textContent, s.getAttribute('aria-label')]), [['GPU 1', '97%', 'GPU 1, NVIDIA RTX A6000'], ['GPU 2', '0%', 'GPU 2, NVIDIA RTX A6000']])
+    assert.equal($(second, '.fm-plot svg')?.getAttribute('aria-label'), 'GPU 2 over the last 30 minutes: now 0%, average 2%, peak 4%', 'its own history')
+    assert.deepEqual([facts(first), facts(second)], [[['Temperature', '84 °C'], ['Power', '296 / 300 W']], [['Temperature', '38 °C'], ['Power', '9.6 / 300 W']]])
+    // The bar's colour says how full; so do the figures beside it, and a screen reader hears a sentence.
+    const meter = $(first, '.fm-vol')!
+    assert.deepEqual([meter.getAttribute('data-tone'), $(second, '.fm-vol')!.getAttribute('data-tone')], ['strained', 'ok'])
+    assert.equal($(meter, '.fm-sr')?.textContent, 'Memory: 96% used, 46.1 / 48 GB, strained')
+    assert.deepEqual([$(meter, '.fm-vol-row')?.getAttribute('aria-hidden'), $(meter, '.fm-ws-bar')?.getAttribute('aria-hidden')], ['true', 'true'])
+    assert.equal(two.v.root.querySelectorAll('[data-key="system"] dt').some((dt) => dt.textContent === 'GPU temperature'), false, 'in one place only')
+
+    const mac = sections([{ name: 'Apple M1 Max', percent: 12, memUsedBytes: 235_847_680, powerW: 0, clockMhz: 647.6, cores: 32 }], { fahrenheit: true }).all[0]!
+    assert.deepEqual([$(mac, 'h2')?.textContent, $(mac, '.fm-section-head .fm-sub')?.textContent, $(mac, '.fm-vol')], ['GPU', 'Apple M1 Max · 32 cores', null])
+    assert.deepEqual(facts(mac), [['Memory in use', '225 MB'], ['Temperature', '183 °F'], ['Power', '0 W'], ['Clock', '648 MHz']], "the machine's one GPU temperature is its one GPU's")
+
+    const silent = sections([{}, {}, { name: 'NVIDIA H100', tempC: 33 }]).all[2]!
+    assert.deepEqual([$(silent, '.fm-big'), $(silent, '.fm-plot'), facts(silent)], [null, null, [['Temperature', '33 °C']]], 'one that never says how busy it is')
+  })
+
+  test('machine cards: a GPU line only with the setting on, and only where there is a reading', () => {
+    const device = (id: string, percent: number | null) => ({ id, name: null, percent, memUsedBytes: null, memTotalBytes: null, tempC: null, powerW: null, powerLimitW: null, clockMhz: null, cores: null })
+    const system = (gpu: unknown) => ({ net: null, disk: null, battery: null, gpu }) as MachineView['system']
+    const machines = [
+      local(),
+      machine({ id: 'env-one', system: system({ percent: 12 }) }),
+      machine({ id: 'env-four', system: system({ percent: 97, devices: [device('0x1', 3), device('0x2', 97), device('0x3', 0), device('0x4', 0)] }) }),
+      machine({ id: 'env-silent', system: system({ percent: null, devices: [device('0x1', null)] }) })
+    ]
+    const metrics = (v: ReturnType<typeof mount>, id: string) => $(v.root, `[data-id="${id}"]`)!.querySelectorAll('.fm-metric').map((m) => m.childNodes.slice(0, 2).map((n) => (n as FakeElement).textContent))
+    const layout = (v: ReturnType<typeof mount>, id: string) => $(v.root, `[data-id="${id}"] .fm-metrics`)!.getAttribute('class')
+    const off = mount(viewOf(machines))
+    assert.equal(layout(off, 'env-one'), 'fm-metrics')
+    for (const id of ['local', 'env-one', 'env-four']) assert.deepEqual(metrics(off, id).map(([label]) => label), ['CPU', 'Memory'])
+    assert.ok(!/GPU/.test($(off.root, '[data-id="env-one"]')!.getAttribute('aria-label') ?? ''))
+    const on = mount(viewOf(machines, { gpuOnCards: true }))
+    assert.deepEqual([layout(on, 'env-one'), layout(on, 'local')], ['fm-metrics fm-metrics--three', 'fm-metrics'])
+    assert.deepEqual(metrics(on, 'env-one')[2], ['GPU', '12%'])
+    assert.deepEqual(metrics(on, 'env-four')[2], ['GPU', '97%busiest of 4'])
+    assert.match($(on.root, '[data-id="env-one"]')!.getAttribute('aria-label') ?? '', /memory 25%, GPU 12%\./)
+    assert.match($(on.root, '[data-id="env-four"]')!.getAttribute('aria-label') ?? '', /memory 25%, busiest of 4 GPUs 97%\./)
+    for (const id of ['local', 'env-silent']) assert.equal(metrics(on, id).length, 2)
+  })
+
+  test('disk space: the worst disk on the card, every disk on the page, and nothing with the setting off or no reading', () => {
+    const volumes = [
+      { name: 'Macintosh HD', totalBytes: 994e9, usedBytes: 412e9, main: true },
+      { name: 'Media', totalBytes: 4e12, usedBytes: 3.8e12 },
+      { name: 'Scratch', totalBytes: 1e12, usedBytes: 0.992e12 }
+    ]
+    const disk = (list: unknown[]) => ({ net: null, gpu: null, battery: null, disk: { totalBytes: 994e9, usedBytes: 412e9, readBytesPerSec: null, writeBytesPerSec: null, volumes: list } }) as unknown as MachineView['system']
+    const machines = [local(), machine({ id: 'env-one', system: disk(volumes.slice(0, 1)) }), machine({ id: 'env-three', system: disk(volumes) }), basic({ id: 'env-basic' })]
+    const row = (root: FakeElement) => root.querySelectorAll('.fm-vol').map((r) => [$(r, '.fm-vol-label')!.textContent, $(r, '.fm-vol-pct')!.textContent, $(r, '.fm-vol-space')!.textContent, r.getAttribute('data-tone')])
+    const v = mount(viewOf(machines, { diskSpace: true }))
+    const cardOf = (view: ReturnType<typeof mount>, id: string) => $(view.root, `[data-id="${id}"]`)!
+    assert.deepEqual(row(cardOf(v, 'env-one')), [['Macintosh HD', '41% used', '582 GB free', 'ok']])
+    assert.deepEqual(row(cardOf(v, 'env-three')), [['Scratch', '99% used', '8 GB free', 'critical']])
+    assert.match(cardOf(v, 'env-three').getAttribute('aria-label') ?? '', /memory 25%, disk Scratch 99% used, 8 GB free, critical\./)
+    assert.deepEqual([$(cardOf(v, 'env-one'), '.fm-vol .fm-metric-label')?.textContent, $(cardOf(v, 'env-one'), '.fm-vol-label')?.getAttribute('title')], ['Disk', 'Macintosh HD'], 'labelled as CPU and memory are')
+    for (const id of ['local', 'env-basic']) assert.deepEqual(row(cardOf(v, id)), [], id)
+    v.handle.show('env-three')
+    const section = $(v.root, '[data-key="disks"]')!
+    assert.equal(section.getAttribute('aria-label'), 'Disks')
+    assert.deepEqual(row(section).map((r) => [r[0], r[3]]), [['Macintosh HD', 'ok'], ['Media', 'ok'], ['Scratch', 'critical']], '95% of 4 TB with 200 GB free is fine')
+    v.handle.show('env-one')
+    assert.equal($(v.root, '[data-key="disks"]')!.getAttribute('aria-label'), 'Disk')
+    v.handle.show('env-basic')
+    assert.equal($(v.root, '[data-key="disks"]'), null)
+    const off = mount(viewOf(machines))
+    assert.equal(off.root.querySelectorAll('.fm-vol').length, 0)
+    off.handle.show('env-three')
+    assert.equal($(off.root, '[data-key="disks"]'), null)
   })
 
   test('more than 256 cores: one quiet line says per-core load is not drawn', () => {
@@ -313,23 +474,23 @@ describe('a machine', () => {
   })
 })
 
-describe('the install row', () => {
+describe('full readings: installing Fleet Monitor there', () => {
   const absent = (name: string, id = '00000000-0000-4000-8000-000000000001') => basic({ id, name })
 
   test('quotes a plain name; uses the id for a name a shell would read as code', () => {
     const v = mount(viewOf([local(), absent('Build Box'), absent('Build Box”; Write-Output injected; #', 'env-b')]))
     v.handle.show('00000000-0000-4000-8000-000000000001')
-    $(v.root, '[data-action="install"]')!.click()
+    $(v.root, '[data-action="access"]')!.click()
     assert.equal($(v.root, '[data-command]')?.textContent, 'orca plugin install mswdev.fleet-monitor --environment "Build Box"')
     v.handle.show('env-b')
-    $(v.root, '[data-action="install"]')!.click()
+    $(v.root, '[data-action="access"]')!.click()
     assert.equal($(v.root, '[data-command]')?.textContent, 'orca plugin install mswdev.fleet-monitor --environment=env-b')
   })
 
   test('with neither a safe name nor a safe id there is no command, only words', () => {
     const v = mount(viewOf([local(), absent('$(id)', '-bad id')]))
     v.handle.show('-bad id')
-    $(v.root, '[data-action="install"]')!.click()
+    $(v.root, '[data-action="access"]')!.click()
     assert.ok($(v.root, '[data-command]') === null, 'no command')
     assert.ok($(v.root, '[data-action="copy"]') === null, 'no copy button')
     assert.match(text(v.root), /cannot be put in a command safely/)
@@ -338,14 +499,14 @@ describe('the install row', () => {
   test('uses the launcher this computer has (orca-ide on Linux)', () => {
     const v = mount(viewOf([local(), absent('Build Box')], { cli: { path: '/x', source: 'bundled', error: null, launcher: 'orca-ide' } }))
     v.handle.show('00000000-0000-4000-8000-000000000001')
-    $(v.root, '[data-action="install"]')!.click()
+    $(v.root, '[data-action="access"]')!.click()
     assert.match($(v.root, '[data-command]')?.textContent ?? '', /^orca-ide plugin install /)
   })
 
   test('the body exists while collapsed, and "Copied" is announced', () => {
     const v = mount(viewOf([local(), absent('Build Box')]))
     v.handle.show('00000000-0000-4000-8000-000000000001')
-    const toggle = $(v.root, '[data-action="install"]')!
+    const toggle = $(v.root, '[data-action="access"]')!
     const body = $(v.root, `#${toggle.getAttribute('aria-controls')}`)
     assert.ok(body, 'aria-controls names an element while collapsed')
     assert.equal(body.hasAttribute('hidden'), true)
@@ -356,6 +517,331 @@ describe('the install row', () => {
     $(v.root, '[data-action="copy"]')!.click()
     assert.equal(v.document.copied[0], 'orca plugin install mswdev.fleet-monitor --environment "Build Box"')
     assert.equal($(v.root, '[role="status"][aria-live="polite"]')?.textContent, 'Command copied')
+  })
+})
+
+describe('reading a machine over SSH', () => {
+  type Ssh = NonNullable<MachineView['ssh']>
+  const over = (ssh: Partial<Ssh>) => basic({ ssh: { address: null, suggested: '192.0.2.7', state: 'off', ...ssh } })
+  const failed = (problem: Ssh['problem']) => over({ address: 'build@far.example', state: 'failed', problem })
+  const page = (m: MachineView, ssh?: (id: string, address: string, trust?: string) => Promise<boolean | null>) => {
+    const v = mount(viewOf([local(), m]), null, null, ssh)
+    v.handle.show('env-a')
+    return v
+  }
+  const field = (root: FakeElement) => $(root, '[data-input="ssh"]')!
+
+  test('one row under the header that opens to both ways, installing first, with the address it was paired at', () => {
+    const v = page(over({}))
+    assert.deepEqual(parts(v.root), ['access', 'cpu', 'memory', 'system'])
+    const toggle = $(v.root, '[data-action="access"]')!
+    const body = $(v.root, `#${toggle.getAttribute('aria-controls')}`)!
+    const open = () => [toggle.getAttribute('aria-expanded'), body.hasAttribute('hidden')]
+    assert.deepEqual([text(toggle), ...open()], ['Get full readings from this machine', 'false', true])
+    toggle.click()
+    assert.deepEqual(open(), ['true', false])
+    assert.deepEqual(body.querySelectorAll('h2').map(text), [
+      'Install Fleet Monitor on this machine for measured CPU, activity and processes',
+      'Use SSH if it cannot run plugins, like a headless server'
+    ])
+    assert.equal(field(v.root).value, '192.0.2.7')
+    assert.equal(text(field(v.root).parentNode as FakeElement), 'SSH address', 'the field has a label')
+    toggle.click()
+    assert.deepEqual(open(), ['false', true])
+  })
+
+  test('SSH alone where Orca lists no plugins (its headless server); installing alone where SSH cannot be offered', () => {
+    const ways = (m: MachineView) => {
+      const row = $(page(m).root, '[data-key="access"]')!
+      return [row.querySelectorAll('h2').map((title) => text(title).split(' ')[0]), $(row, '[data-input="ssh"]') !== null, row.querySelector('svg')!.querySelectorAll('path').map((p) => p.getAttribute('d')).join()]
+    }
+    const both = ways(over({}))
+    const ssh = ways({ ...over({}), beacon: { ...basic().beacon, remotePlugin: 'unknown' } })
+    const install = ways(basic())
+    assert.deepEqual([both, ssh, install].map(([titles, field]) => [titles, field]), [
+      [['Install', 'Use'], true],
+      [[], true],
+      [['Install'], false]
+    ], 'the one way there is needs no title of its own')
+    assert.deepEqual([install[2] === both[2], ssh[2] === both[2]], [true, false], 'nor is SSH a download')
+  })
+
+  test('Enter and Connect send the address as typed; an answer of no is said at the field', async () => {
+    const sent: [string, string][] = []
+    let answer: boolean | null = false
+    const v = page(over({}), async (id, address) => {
+      sent.push([id, address])
+      return answer
+    })
+    $(v.root, '[data-action="access"]')!.click()
+    const type = (value: string) => {
+      field(v.root).value = value
+      field(v.root).dispatchEvent({ type: 'input', target: field(v.root) })
+    }
+    type(' build@far.example ')
+    field(v.root).dispatchEvent({ type: 'keydown', key: 'Enter', target: field(v.root), preventDefault: () => {} } as never)
+    assert.equal($(v.root, '[data-action="ssh-connect"]')!.getAttribute('aria-disabled'), 'true', 'working')
+    await settle()
+    assert.deepEqual(sent, [['env-a', 'build@far.example']])
+    assert.equal(field(v.root).getAttribute('aria-invalid'), 'true')
+    const error = $(v.root, `#${field(v.root).getAttribute('aria-describedby')}`)!
+    assert.match(text(error), /^SSH cannot use that address/)
+    assert.ok(v.root.querySelectorAll('[role="status"]').some((s) => text(s) === text(error)), 'and it is spoken')
+    assert.equal(field(v.root).value, ' build@far.example ', 'what was typed stays')
+    answer = null
+    $(v.root, '[data-action="ssh-connect"]')!.click()
+    await settle()
+    assert.match(text($(v.root, '.fm-ssh-error')!), /could not be saved/)
+    type('')
+    $(v.root, '[data-action="ssh-connect"]')!.click()
+    await settle()
+    assert.equal(sent.length, 2, 'an empty field is not sent: that would be Disconnect')
+    assert.match(text($(v.root, '.fm-ssh-error')!), /^SSH cannot use that address/)
+  })
+
+  test('each failure, in the same row: what it is, what to do next, the address to correct, and Cancel', () => {
+    const cases: [Ssh['problem'], RegExp, RegExp][] = [
+      [{ kind: 'no-ssh' }, /^This computer has no ssh command/, /Install OpenSSH/],
+      [{ kind: 'host-key', key: '' }, /does not know the SSH key at build@far.example/, /Connect once from a terminal/],
+      [{ kind: 'key-changed' }, /has changed$/, /Another machine may be answering.*in a terminal/],
+      [{ kind: 'sign-in' }, /did not let this computer sign in/, /passphrase has to be added to your ssh agent first, with ssh-add/],
+      [{ kind: 'unreachable', detail: 'ssh: connect to host far.example port 22: Connection refused' }, /cannot be reached/, /Connection refused/],
+      [{ kind: 'no-node' }, /^No Node\.js/, /Install Node\.js 24/],
+      [{ kind: 'dropped' }, /dropped/, /connecting again/],
+      [{ kind: 'other', detail: XSS }, /did not work/, /<img src=x/],
+      [{ kind: 'mismatch', figure: 'platform', there: 'linux', orca: 'darwin' }, /is another machine/, /It runs Linux, and Orca says Build Box runs macOS/],
+      [{ kind: 'mismatch', figure: 'cores', there: 4, orca: 8 }, /is another machine/, /It has 4 cores, and Orca says Build Box has 8/],
+      [{ kind: 'mismatch', figure: 'memory', there: 16 * GIB, orca: 32 * GIB }, /is another machine/, /It has 16 GB of memory, and Orca says Build Box has 32 GB/]
+    ]
+    for (const [problem, title, body] of cases) {
+      const v = page(failed(problem))
+      assert.deepEqual(parts(v.root), ['access', 'cpu', 'memory', 'system'], 'and neither way is offered beside it')
+      const row = $(v.root, '.fm-access')!
+      assert.match(text($(row, '.fm-access-text')!), title)
+      assert.match(text($(row, '.fm-access-body')!), body)
+      assert.equal(field(v.root).value, 'build@far.example')
+      assert.deepEqual(row.querySelectorAll('button').map(text), ['Cancel', 'Connect'])
+      const spoken = $(v.root, '[data-key="ssh-status"]')!.childNodes.map((line) => line.textContent)
+      assert.deepEqual([spoken.length, title.test(spoken[0]!)], [2, true], 'spoken as two sentences')
+      assert.equal(/Update |orca plugin/.test(text(v.root)), false)
+    }
+    assert.deepEqual(dom.document.markupWrites, [])
+  })
+
+  test('connected: the page of a full machine, with SSH a fact in System and Disconnect beside it', async () => {
+    const sent: string[] = []
+    const beacon = { ...machine().beacon, pluginKey: null, remotePlugin: 'absent' as const, overSsh: true as const, version: '1.0.0' }
+    const v = page(machine({ beacon, ssh: { address: 'build@far.example', suggested: '', state: 'connected' } }), async (_id, address) => {
+      sent.push(address)
+      return true
+    })
+    assert.deepEqual(parts(v.root), ['cpu', 'memory', 'system'])
+    assert.equal(text(v.root.querySelectorAll('[data-key="system"] .fm-fact').at(-1)!), 'ConnectionSSH, build@far.exampleDisconnect')
+    assert.equal(text($(v.root, '[data-key="ssh-status"]')!), 'Read over SSH from build@far.example', 'spoken')
+    assert.equal($(v.root, '[data-input="ssh"]'), null)
+    assert.equal(/Update Fleet|out of date|Install Fleet Monitor/i.exec(text(v.root)), null)
+    $(v.root, '[data-action="ssh-disconnect"]')!.click()
+    await settle()
+    assert.deepEqual(sent, [''])
+  })
+
+  test('focus: on the row while it connects, never on Cancel; then on what stood under it; and in System after Disconnect', async () => {
+    const v = page(over({}), async () => true)
+    $(v.root, '[data-action="access"]')!.click()
+    const connecting = over({ address: 'build@far.example', state: 'off' })
+    $(v.root, '[data-action="ssh-connect"]')!.focus()
+    $(v.root, '[data-action="ssh-connect"]')!.click()
+    v.push(viewOf([local(), connecting]))
+    await settle()
+    assert.deepEqual(parts(v.root), ['access', 'cpu', 'memory', 'system'])
+    assert.equal(text($(v.root, '.fm-access')!), 'Connecting to build@far.example over SSH…Cancel')
+    const focused = () => v.document.activeElement?.getAttribute('data-key') ?? v.document.activeElement?.getAttribute('data-id') ?? v.document.activeElement?.tagName
+    assert.equal(focused(), 'access')
+    const connected = viewOf([local(), machine({ beacon: { ...machine().beacon, overSsh: true as const }, ssh: { address: 'build@far.example', suggested: '', state: 'connected' } })])
+    v.push(connected)
+    assert.equal(parts(v.root)[0], 'cpu')
+    assert.equal(focused(), 'cpu')
+    $(v.root, '[data-action="ssh-disconnect"]')!.focus()
+    v.push(viewOf([local(), over({})]))
+    assert.equal(focused(), 'system')
+
+    v.push(connected)
+    $(v.root, '[data-action="ssh-disconnect"]')!.focus()
+    v.document.focused = false
+    v.push(viewOf([local(), over({})]))
+    assert.equal(focused(), 'BODY', 'never taken from a terminal being typed in')
+  })
+
+  test('a key not known yet: shown whole, with what to compare it with; trusting sends that key, once', async () => {
+    const key = 'ssh-ed25519 SHA256:w7SxhL2U/OEdVVR17JmbmdBuCtmEEzU/p/vtzCcxUd8'
+    const sent: unknown[][] = []
+    let kept: boolean | null = null
+    const v = page(failed({ kind: 'host-key', key }), async (...args) => {
+      sent.push(args)
+      return kept
+    })
+    const row = $(v.root, '.fm-access')!
+    assert.match(text(row), /Run this on Build Box\. Trust the key below only if it shows the same SHA256 text\./)
+    assert.deepEqual(row.querySelectorAll('button').map(text), ['Cancel', 'Copy', 'Trust and connect'], 'and no address beside it')
+    $(row, '[data-action="copy"]')!.click()
+    assert.deepEqual(v.document.copied, ['ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub'])
+    const trust = () => $(v.root, '[data-action="ssh-trust"]')!
+    assert.equal(text($(v.root, `#${trust().getAttribute('aria-describedby')}`)!), key)
+    trust().click()
+    trust().click()
+    await settle()
+    assert.deepEqual(sent, [['env-a', 'build@far.example', key]])
+    assert.match(text($(v.root, '.fm-ssh-error')!), /could not be saved/)
+    kept = true
+    trust().click()
+    await settle()
+    assert.equal(sent.length, 2)
+
+    const command = (offered: string, platform: 'linux' | 'win32') => $(page({ ...failed({ kind: 'host-key', key: offered }), host: { ...basic().host, platform } }).root, '[data-command]')?.textContent
+    assert.equal(command('ecdsa-sha2-nistp256 SHA256:x', 'win32'), 'ssh-keygen -lf C:\\ProgramData\\ssh\\ssh_host_ecdsa_key.pub')
+    assert.equal(command('ssh-rsa SHA256:x', 'linux'), 'ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub')
+  })
+
+  for (const [how, label] of [['connected', 'Disconnect'], ['offline', 'Stop using SSH'], ['connecting', 'Cancel'], ['failed', 'Cancel']] as const) {
+    test(`a stop that fails while ${how} says so beside "${label}" and aloud, never of the address`, async () => {
+      const FAILED = 'Could not confirm that SSH was turned off. Try again.'
+      const m = {
+        connected: machine({ beacon: { ...machine().beacon, overSsh: true as const }, ssh: { address: 'build@far.example', suggested: '', state: 'connected' } }),
+        offline: { ...over({ address: 'build@far.example' }), online: false, status: 'offline' as const },
+        connecting: over({ address: 'build@far.example' }),
+        failed: failed({ kind: 'sign-in' })
+      }[how]
+      let answer: boolean | null = false
+      const v = page(m, async () => answer)
+      const stop = () => $(v.root, '[data-action="ssh-disconnect"]')!
+      const said = () => $(v.root, '[data-key="ssh-status"]')!.textContent
+      // The worker says no, then does not answer.
+      for (answer of [false, null]) {
+        stop().focus()
+        stop().click()
+        assert.equal(stop().getAttribute('aria-disabled'), 'true')
+        assert.notEqual(said(), FAILED, 'so the second time is heard too')
+        assert.equal(text(v.root).includes('Connecting…'), false)
+        await settle()
+        v.runTimers()
+        const error = $(v.root, `#${stop().getAttribute('aria-describedby')}`)!
+        assert.deepEqual([stop().textContent, error.textContent, said()], [label, FAILED, FAILED])
+        assert.equal(error.parentNode === stop().parentNode, true, 'beside it')
+        assert.equal(v.document.activeElement === stop(), true)
+        assert.equal(v.root.querySelectorAll('.fm-ssh-error').length, 1)
+        assert.notEqual($(v.root, '[data-input="ssh"]')?.getAttribute('aria-invalid'), 'true')
+      }
+      // It had stopped after all.
+      v.push(viewOf([local(), over({})]))
+      assert.equal(v.root.querySelectorAll('.fm-ssh-error').length, 0)
+      assert.equal(said(), '')
+    })
+  }
+
+  test('offline: an address kept for it is said, and can be given up', async () => {
+    const sent: string[] = []
+    const offline = (ssh?: Partial<Ssh>) => ({ ...over(ssh ?? {}), online: false, status: 'offline' as const })
+    const v = page(offline({ address: 'build@far.example' }), async (_id, address) => {
+      sent.push(address)
+      return true
+    })
+    assert.deepEqual(parts(v.root).slice(0, 2), ['access', 'offline'])
+    assert.equal(text($(v.root, '.fm-access')!), 'Connects to build@far.example over SSH once it is back onlineStop using SSH', 'not Cancel: nothing is being tried')
+    $(v.root, '[data-action="ssh-disconnect"]')!.focus()
+    $(v.root, '[data-action="ssh-disconnect"]')!.click()
+    v.push(viewOf([local(), offline()]))
+    await settle()
+    v.runTimers()
+    assert.deepEqual(sent, [''])
+    assert.equal(parts(v.root).includes('access'), false, 'nothing is offered while it is offline')
+    assert.equal(v.document.activeElement?.getAttribute('data-action'), 'retry')
+  })
+})
+
+describe("a machine's page", () => {
+  const disk = (name: string, usedPct: number, main = false) => ({ name, totalBytes: 100e9, usedBytes: usedPct * 1e9, ...(main ? { main: true as const } : {}) })
+  const gpu = (id: string, percent: number, mem: number | null = null) => ({ id, name: 'NVIDIA RTX A6000', percent, memUsedBytes: mem && mem * GIB, memTotalBytes: mem && 100 * GIB, tempC: null, powerW: null, powerLimitW: null, clockMhz: null, cores: null })
+  const system = { net: null, battery: null, gpu: { percent: 97, devices: [gpu('0000:01:00.0', 97, 96), gpu('0000:02:00.0', 3, 40)] }, disk: { volumes: [disk('/', 40, true), disk('/scratch', 97)] } } as unknown as MachineView['system']
+  const workspaces = { byCpu: [{ id: 'w', name: 'payments-api', repo: '', cpu: 88, memory: 2 * GIB, sessions: 1 }], byMemory: [] } as MachineView['workspaces']
+  /** Strained CPU, macOS's memory pressure critical, a full disk, and an Orca older than this desk's. */
+  const troubled = (over: Partial<MachineView> = {}) =>
+    machine({
+      system,
+      workspaces,
+      orcaVersion: '1.4.300',
+      health: { level: 'critical', reasons: ['CPU 86% ≥ 85%'], cpu: 'strained', memory: 'critical' },
+      cpu: { percent: 86, source: 'beacon', perCore: [86, 86, 86, 86], groups: null },
+      memory: { total: 16 * GIB, used: 15 * GIB, available: GIB, percent: 94, source: 'beacon', reliable: true, kind: 'used', pressurePercent: 90, mac: { total: 16 * GIB, used: 15 * GIB, pressure: 'critical' } } as unknown as MachineView['memory'],
+      ...over
+    })
+  const viewWith = (...machines: MachineView[]) => viewOf([local({ orcaVersion: '1.4.328' }), ...machines], { diskSpace: true })
+  const fold = (root: FakeElement, id: string) => $(root, `[data-action="fold"][data-id="${id}"]`)!
+  const section = (root: FakeElement, key: string) => $(root, `[data-key="${key}"]`)!
+
+  test('one order: what is wrong, CPU, memory, disk, System, then the lists that grow', () => {
+    const lost = { how: 'stale' as const, since: NOW, lastReadingAt: NOW, level: 'critical' as const, summary: 'x' }
+    const v = mount(viewWith(troubled({ lost })))
+    v.handle.show('env-a')
+    assert.deepEqual(parts(v.root), ['lost', 'cpu', 'memory', 'disks', 'system', 'gpu:0000:01:00.0', 'gpu:0000:02:00.0', 'workspaces'])
+  })
+
+  test("a section's heading folds it to its name, its level in words and its main figure", () => {
+    const v = mount(viewWith(troubled()))
+    v.handle.show('env-a')
+    const ids = v.root.querySelectorAll('[data-action="fold"]').map((b) => b.getAttribute('data-id')!)
+    assert.deepEqual(ids, ['cpu', 'memory', 'disks', 'system', 'gpu:1', 'gpu:2', 'workspaces'])
+    for (const id of ids) {
+      const button = fold(v.root, id)
+      assert.deepEqual([button.tagName.toLowerCase(), (button.parentNode as FakeElement).tagName.toLowerCase(), button.getAttribute('aria-expanded')], ['button', 'h2', 'true'], 'a real button in the heading, open at first')
+      button.focus()
+      button.click()
+      assert.equal(button.getAttribute('aria-expanded'), 'false')
+      assert.ok(v.document.activeElement === button, 'focus stays on it')
+    }
+    const line = (key: string) => [text(section(v.root, key)), section(v.root, key).getAttribute('data-tone')]
+    assert.deepEqual(line('cpu'), ['CPUStrained86%', 'strained'])
+    assert.deepEqual(line('memory'), ['MemoryCriticalpressure critical94%', 'critical'])
+    assert.deepEqual(line('disks'), ['DisksCritical/scratch97% used', 'critical'])
+    assert.deepEqual(line('system'), ['SystemOrca 1.4.300 is out of date: This desk runs 1.4.328', null])
+    assert.deepEqual(line('gpu:0000:01:00.0'), ['GPU 1StrainedMemory 96% ·Load 97%', 'ok'], 'nearly full memory is still said, and which figure is which')
+    assert.deepEqual(line('gpu:0000:02:00.0'), ['GPU 23%', 'ok'])
+    assert.deepEqual(line('workspaces'), ['Top workspacespayments-api22%', null])
+    assert.equal(v.root.querySelectorAll('.fm-plot').length, 0, 'and nothing under them is drawn')
+    fold(v.root, 'cpu').click()
+    assert.equal(fold(v.root, 'cpu').getAttribute('aria-expanded'), 'true')
+    assert.equal(section(v.root, 'cpu').querySelectorAll('.fm-plot').length, 1)
+  })
+
+  test('folded is folded on every machine, GPUs by their number, and is kept for the next panel', () => {
+    const items = new Map<string, string>()
+    const storage = { getItem: (key: string) => items.get(key) ?? null, setItem: (key: string, value: string) => void items.set(key, value) }
+    const other = troubled({ id: 'env-b', name: 'Second Box', system: { ...system, gpu: { percent: 5, devices: [gpu('0000:0a:00.0', 5), gpu('0000:0b:00.0', 6), gpu('0000:0c:00.0', 7)] } } as MachineView['system'] })
+    const view = viewWith(troubled(), other)
+    const v = mount(view, null, null, undefined, createFoldStore(storage))
+    v.handle.show('env-a')
+    fold(v.root, 'gpu:2').click()
+    fold(v.root, 'system').click()
+    assert.equal(items.get('fleet-monitor.folded'), '["gpu:2","system"]')
+    const folded = (root: FakeElement) => root.querySelectorAll('.is-folded').map((s) => s.getAttribute('data-key'))
+    v.handle.show('env-b')
+    assert.deepEqual(folded(v.root), ['system', 'gpu:0000:0b:00.0'])
+    dom.restore()
+    dom = installFakeDom()
+    const next = mount(view, null, null, undefined, createFoldStore(storage))
+    next.handle.show('env-a')
+    assert.deepEqual(folded(next.root), ['system', 'gpu:0000:02:00.0'])
+  })
+
+  test('a section folded in another window is folded here', () => {
+    let kept: string[] = []
+    let changed = () => {}
+    const store: ListStore = { load: () => kept, save: () => {}, onChange: (listener) => ((changed = listener), () => {}) }
+    const v = mount(viewWith(troubled()), null, null, undefined, store)
+    v.handle.show('env-a')
+    assert.equal(fold(v.root, 'memory').getAttribute('aria-expanded'), 'true')
+    kept = ['memory']
+    changed()
+    assert.equal(fold(v.root, 'memory').getAttribute('aria-expanded'), 'false')
   })
 })
 
@@ -514,17 +1000,20 @@ describe('memory (1.1)', () => {
     assert.equal(text($(section, 'h2')!), 'Memory pressure')
     // The install row says what installing adds; the note beside the figure does not repeat it.
     assert.equal(text($(section, '[data-key="pressure-note"]')!), 'Memory pressure as Orca reads it, not RAM in use.')
-    assert.equal(text($(v.root, '.fm-install-text')!), 'Install Fleet Monitor on this machine for real RAM usage, activity and processes')
+    assert.equal(text($(v.root, '.fm-access-body h2')!), 'Install Fleet Monitor on this machine for real RAM usage, activity and processes')
     assert.equal($(section, '[data-key="mem-facts"]'), null)
     assert.ok(!/\bused\b/i.test(text(section).replace('not RAM in use', '')))
     // Not known yet whether Fleet Monitor is there (no install row): the note says it instead.
     const unknown = mount(viewOf([local(), pressureMac({ beacon: { state: 'absent', ageMs: null, seq: null, pluginKey: null, remotePlugin: 'unknown' } })]))
     unknown.handle.show('env-b')
-    assert.equal($(unknown.root, '[data-action="install"]'), null)
+    assert.equal($(unknown.root, '[data-action="access"]'), null)
     assert.equal(
       text($(unknown.root, '[data-key="pressure-note"]')!),
       'Memory pressure as Orca reads it, not RAM in use. Installing Fleet Monitor on that machine adds real RAM usage, swap and pressure.'
     )
+    const overSsh = mount(viewOf([local(), pressureMac({ ssh: { address: 'build@far.example', suggested: '', state: 'failed', problem: { kind: 'dropped' } } })]))
+    overSsh.handle.show('env-b')
+    assert.equal(text($(overSsh.root, '[data-key="pressure-note"]')!), 'Memory pressure as Orca reads it, not RAM in use.', 'nor where SSH was chosen instead')
     const installed = mount(viewOf([local(), pressureMac({ beacon: { state: 'absent', ageMs: null, seq: null, pluginKey: null, remotePlugin: 'installed' } })]))
     installed.handle.show('env-b')
     assert.match(text($(installed.root, '[data-key="pressure-note"]')!), /Turning Fleet Monitor on there adds real RAM usage, swap and pressure\.$/)
@@ -547,14 +1036,14 @@ describe('memory (1.1)', () => {
     const memory = card.querySelectorAll('.fm-metric')[1]!
     assert.deepEqual([text($(memory, '.fm-metric-label')!), text($(memory, '.fm-big')!), text($(memory, '.fm-sub')!)], ['Memory', '25%', '8/32 GB'])
     v.handle.show('env-l')
-    assert.equal(text($(v.root, '.fm-install-text')!), 'Install Fleet Monitor on this machine for measured CPU, activity and processes')
+    assert.equal(text($(v.root, '.fm-access-body h2')!), 'Install Fleet Monitor on this machine for measured CPU, activity and processes')
     assert.equal($(v.root, '[data-key="pressure-note"]'), null)
   })
 
   test('an offline Mac: its last known RAM in use comes from its own history column', () => {
     const v = mount(viewOf([local(), mini({ online: false, status: 'offline', health: { level: 'unknown', reasons: ['offline'], cpu: null, memory: null } })]))
     v.handle.show('env-mini')
-    const facts = $(v.root, '[data-key="facts:Last known"]')!.querySelectorAll('.fm-fact').map((row) => [text($(row, 'dt')!), text($(row, 'dd')!)])
+    const facts = $(v.root, '[data-key="last-known"]')!.querySelectorAll('.fm-fact').map((row) => [text($(row, 'dt')!), text($(row, 'dd')!)])
     assert.deepEqual(facts.find((f) => f[0] === 'Memory'), ['Memory', '94% · 15.1 / 16 GB'])
   })
 })

@@ -1,4 +1,5 @@
 // A time-windowed ring of { t, cpu, mem } points, oldest first.
+import { MAX_GPUS } from './mac-system.ts'
 import type { ExtraHistoryKey, HistoryColumns, HistoryPoint } from './model.ts'
 
 export const HISTORY_WINDOW_MS = 30 * 60_000
@@ -101,6 +102,16 @@ export const EXTRA_HISTORY_KEYS: readonly ExtraHistoryKey[] = ['rx', 'tx', 'dr',
 /** Bytes per second are kept whole; percentages to one decimal. */
 const WHOLE_KEYS: ReadonlySet<ExtraHistoryKey> = new Set(['rx', 'tx', 'dr', 'dw'])
 
+/** A column for each GPU, by its id. A GPU's id can change (Windows gives it another when its driver
+ *  starts again), so only for the MAX_GPUS seen last. */
+function gpuColumns(points: readonly HistoryPoint[], fit: (value: number | undefined) => number | null): Pick<HistoryColumns, 'gpus'> {
+  const ids = new Set<string>()
+  for (const point of [...points].reverse()) {
+    for (const id of Object.keys(point.gpus ?? {})) if (ids.size < MAX_GPUS) ids.add(id)
+  }
+  return ids.size > 0 ? { gpus: Object.fromEntries([...ids].map((id) => [id, points.map((p) => fit(p.gpus?.[id]))])) } : {}
+}
+
 /** Columns of the points. `ram` (RAM in use, from a Mac's own reading) and the 1.2 columns are
  *  there only when some point has them, so a machine without them sends what it always did. */
 export function toColumns(points: readonly HistoryPoint[]): HistoryColumns {
@@ -119,7 +130,7 @@ export function toColumns(points: readonly HistoryPoint[]): HistoryColumns {
     const fit = WHOLE_KEYS.has(key) ? whole : round
     columns[key] = points.map((p) => fit(p[key]))
   }
-  return columns
+  return { ...columns, ...gpuColumns(points, round) }
 }
 
 /** Every `step`-th point, newest kept, to shrink a snapshot that would be too large. */
@@ -133,10 +144,11 @@ export function downsample(columns: HistoryColumns, step: number): HistoryColumn
     const column = columns[key]
     if (column) out[key] = column.filter(keep)
   }
+  if (columns.gpus) out.gpus = Object.fromEntries(Object.entries(columns.gpus).map(([id, column]) => [id, column.filter(keep)]))
   return out
 }
 
-/** The columns without the 1.2 ones: what a snapshot that is too large sheds first. */
+/** The columns without the 1.2 ones and the GPUs': what a snapshot that is too large sheds first. */
 export function coreColumns(columns: HistoryColumns): HistoryColumns {
   const out: HistoryColumns = { t: columns.t, cpu: columns.cpu, mem: columns.mem }
   if (columns.ram) out.ram = columns.ram

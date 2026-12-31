@@ -245,8 +245,8 @@ describe('the worker in Chinese', () => {
     const h = inLanguage('zh-CN', () => assessHealth({ online: true, cpu: { percent: 90, source: 'beacon' }, memory: { percent: 90, reliable: true } }, DEFAULT_HEALTH))
     assert.deepEqual(h.reasons, ['CPU 90% ≥ 85%', '内存 90% ≥ 88%'])
     const summary = inLanguage('zh-CN', () => memorySummary({ percent: 90, reliable: true, kind: 'pressure', total: 32 * 2 ** 30 }))
-    assert.equal(summary, '内存压力 90%，共 32 GB')
-    assert.equal(memorySummary({ percent: 90, reliable: true, kind: 'pressure', total: 32 * 2 ** 30 }), 'memory pressure 90% of 32 GB')
+    assert.equal(summary, '内存压力 90%，内存共 32 GB')
+    assert.equal(memorySummary({ percent: 90, reliable: true, kind: 'pressure', total: 32 * 2 ** 30 }), 'memory pressure 90%, 32 GB of RAM')
   })
 
   test("follows the setting, else the panel's Orca language, else the OS", () => {

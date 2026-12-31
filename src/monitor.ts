@@ -1,20 +1,20 @@
 // Wires the pieces together inside a worker. Everything that touches the outside world comes in
 // through `MonitorDeps`, so tests run the real wiring with a fake CLI and a fake clock.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { MemoryAlerts, oneLine, type AlertNotice } from './alerts.ts'
-import { BEACON_INTERVAL_MS, encodeBeacon } from './beacon.ts'
+import { MemoryAlerts, type AlertNotice } from './alerts.ts'
 import { PanelBridge } from './bridge.ts'
 import { localAnswer, remoteAnswer, unavailableAnswer } from './process-answer.ts'
-import { encodeProcessLine, PROCESS_INTERVAL_MS } from './process-line.ts'
 import { largestProcess, type ProcessTable } from './processes.ts'
+import { Readings, type ProcessSource, type SampleSource } from './readings.ts'
 import type { StarSource } from './star.ts'
 import type { TopProcess } from './model.ts'
 import { cliLauncherName, type CliResolution, type CommandRunner } from './cli.ts'
-import type { CliInfo, LocalSample } from './model.ts'
+import { SshLinks, type SshDeps } from './ssh.ts'
+import type { CliInfo } from './model.ts'
 import { openOwnPanel, pluginKeyFromPath, SHOW_COMMAND_ID } from './open-panel.ts'
-import { isPluginKey } from './bounds.ts'
+import { isPluginKey, isSshAddress, oneLine } from './bounds.ts'
 import { FleetPoller, LOCAL_ID } from './poller.ts'
-import { readSettings, type FleetSettings } from './settings.ts'
+import { readSettings, SSH_SETTING, type FleetSettings } from './settings.ts'
 import { WorkerLanguage } from './language.ts'
 import { STATUS_BAR_ID, statusBarView, type StatusBarView } from './status-bar.ts'
 // src/protocol.ts types `fleet.*` requests and posts; tsconfig includes it, nothing imports it.
@@ -32,10 +32,6 @@ const HEADLESS_AFTER_MS = 2 * 60_000
 /** While judged headless, the status bar is still tried this often. */
 const HEADLESS_RETRY_MS = 60_000
 const LOG_REPEAT_MS = 10 * 60_000
-/** Longest wait for the sampler's own reads (a Mac's memory) before a sample is taken anyway. */
-const PREPARE_WAIT_MS = 3_000
-/** After memory pressure was last critical, process reads wait this long (one slow `top` beat). */
-export const CRITICAL_HOLD_MS = 120_000
 
 export type WorkerOrca = Pick<OrcaWorkerApi, 'settings' | 'panels' | 'host' | 'log' | 'commands'>
 
@@ -45,9 +41,7 @@ export type MonitorDeps = {
   clearInterval: (handle: unknown) => void
   setTimeout: (fn: () => void, ms: number) => unknown
   clearTimeout: (handle: unknown) => void
-  /** `prepare`, when there is one, reads what a sample needs that takes a child process (a Mac's
-   *  memory) and is awaited before each `sample()`. */
-  sampler: { sample(): LocalSample; latest(): LocalSample | null; prepare?(): Promise<void> }
+  sampler: SampleSource
   resolveCli: (override: string | null) => CliResolution
   createRunner: (cliPath: () => string | null) => { run: CommandRunner; stop(): void }
   localName: () => string
@@ -68,6 +62,8 @@ export type MonitorDeps = {
   /** Stars this plugin's repository with the person's `gh` when they press the panel's link
    *  (src/star.ts); absent where that is not offered. */
   star?: StarSource | null
+  /** What reading a paired machine over SSH needs (src/ssh.ts); absent where that is not offered. */
+  ssh?: Pick<SshDeps, 'program' | 'spawn' | 'kill' | 'platform'> | null
   /** Wall clock, epoch ms (process tables carry wall times); Date.now when not given. */
   wall?: () => number
   /** The operating system's locales, most preferred first, for when no panel has said Orca's
@@ -82,18 +78,6 @@ function safely(ask: () => boolean): boolean {
   } catch {
     return false
   }
-}
-
-/** What the monitor needs of src/processes.ts's ProcessSampler. */
-export type ProcessSource = {
-  readonly supported: boolean
-  setPublishing(on: boolean): void
-  localTable(): Promise<ProcessTable | null>
-  publishTable(): Promise<ProcessTable | null>
-  stop(): void
-  /** True while the list cannot be read on this computer at all (Windows, when PowerShell cannot
-   *  run the reader); nothing is published then, and the panel says why. */
-  unavailable?(): boolean
 }
 
 export type FleetMonitor = {
@@ -179,10 +163,11 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
     if (statusTimer === null) statusTimer = deps.setTimeout(() => void pushStatus(), STATUS_BAR_DEBOUNCE_MS)
   }
 
-  // Memory alerts, on every new memory reading of a machine.
+  // Memory and disk space alerts, on every new reading of a machine.
   const alerts = new MemoryAlerts({
     now: deps.now,
     enabled: () => settings.memoryAlerts,
+    disksEnabled: () => settings.diskSpace,
     health: () => settings.health,
     memoryRules: () => settings.memoryRules,
     log: (line) => orca.log(`fleet-monitor: ${oneLine(line)}`)
@@ -225,49 +210,13 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
     const at = takenAt - table.memAgeMs
     if (!localLargest || at >= localLargest.at) localLargest = { largest, at }
   }
-  /** This computer publishes its top processes along with its readings (the beacon setting),
-   *  where it can read them. */
-  const publishingProcesses = (): boolean => processes !== null && settings.beacon && !processes.unavailable?.()
-  /** The background process beat waits while macOS memory pressure is critical, and for
-   *  CRITICAL_HOLD_MS after it was last seen critical: a Mac flipping between warning and critical
-   *  would otherwise restart `top` (about 2 s of CPU each time) every few seconds, just when it
-   *  can least afford it. A reading that says nothing about pressure (none came, or no level in
-   *  it) keeps a hold going rather than ending it. A person asking for this computer's list is
-   *  still answered (src/processes.ts localTable), critical or not: someone is looking. */
-  let criticalUntil = Number.NEGATIVE_INFINITY
-  const memoryCritical = (): boolean => {
-    const now = deps.now()
-    const pressure = deps.sampler.latest()?.macMemory?.pressure ?? null
-    if (pressure === 'critical' || (pressure === null && now < criticalUntil)) criticalUntil = now + CRITICAL_HOLD_MS
-    return now < criticalUntil
-  }
-  /** The process beat (one `ps` every PROCESS_INTERVAL_MS, with the slow `top` stream) runs while
-   *  the list is published, and while a panel is open here (for this computer's largest process,
-   *  which the overview names); not while memory is critical (memoryCritical). An open process
-   *  list keeps the fast stream going regardless, until 20 s after its last request. */
-  const processBeat = (): boolean => processes !== null && (publishingProcesses() || poller?.mode() === 'fast') && !memoryCritical()
-  const syncPublishing = (): void => {
-    processes?.setPublishing(processBeat())
-  }
-  let processSeq = 0
-  let processStopped = false
-  /** One process beat: this Mac's processes read, and its top list logged for paired desktops
-   *  while publishing. */
-  const publishProcesses = async (): Promise<void> => {
-    syncPublishing()
-    if (processStopped || !processes || !processBeat()) return
-    const table = await processes.publishTable()
-    if (processStopped || !table) return
-    noteTable(table)
-    if (publishingProcesses()) {
-      processSeq += 1
-      const line = encodeProcessLine(table, { run: runId, seq: processSeq, intervalMs: PROCESS_INTERVAL_MS })
-      if (line) orca.log(line)
-    }
-    poller?.onLocalProcesses()
-  }
   let bridge: PanelBridge | null = null
-  const activePoller = new FleetPoller(
+  // Machines read over SSH, where this Orca lets a plugin keep their addresses.
+  const ssh =
+    deps.ssh && typeof orca.settings.set === 'function'
+      ? new SshLinks({ ...deps.ssh, now: deps.now, onLines: (id, lines) => activePoller.onSshLines(id, lines), onChange: (id) => activePoller.onSshChange(id) })
+      : null
+  const activePoller: FleetPoller = new FleetPoller(
     {
       run: runner.run,
       now: deps.now,
@@ -277,12 +226,17 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
       pluginId: PLUGIN_ID,
       localProcesses: () => (localListAt === null && !localLargest ? null : { takenAt: localListAt, lastLargest: localLargest }),
       idleWhenSlow,
+      ssh,
       onChange: () => {
         bridge?.notify()
         scheduleStatus()
       },
       onMemoryReading: (reading) => {
         const notice = alerts.observe(reading)
+        if (notice) void showAlert(notice)
+      },
+      onDisksReading: (reading) => {
+        const notice = alerts.observeDisks(reading)
         if (notice) void showAlert(notice)
       },
       onMemoryLost: (event) => {
@@ -302,6 +256,8 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
     thresholds: () => ({ ...settings.health, ramUsedBusy: settings.memoryRules.ramUsedBusyPercent }),
     fahrenheit: () => settings.fahrenheit,
     starLink: () => settings.starLink,
+    gpuOnCards: () => settings.gpuOnCards,
+    diskSpace: () => settings.diskSpace,
     run: runId,
     setTimeout: deps.setTimeout,
     clearTimeout: deps.clearTimeout
@@ -359,6 +315,21 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
       }
       return { starred }
     }),
+    // "Connect", "Trust and connect" and "Disconnect" on a machine's page: keeps its address, or forgets it.
+    orca.panels.handle('fleet.ssh', async (input) => {
+      const id = input && typeof input === 'object' && typeof input.id === 'string' ? input.id : null
+      const address = input && typeof input === 'object' && typeof input.address === 'string' ? input.address.trim() : null
+      const trust = input && typeof input === 'object' && typeof input.trust === 'string' ? input.trust : ''
+      if (!id || address === null) throw Object.assign(new Error('fleet.ssh needs { id, address }'), { code: 'invalid_params' })
+      activePoller.heartbeat()
+      if (!activePoller.stateOf(id)?.ssh || (address && !isSshAddress(address))) return { ok: false }
+      // Machines no longer paired are left out of what is saved.
+      const saved = Object.entries({ ...settings.sshMachines, [id]: address }).filter(([key, value]) => value && activePoller.stateOf(key))
+      await orca.settings.set(SSH_SETTING, saved.length > 0 ? JSON.stringify(Object.fromEntries(saved)) : '')
+      await reloadSettings()
+      activePoller.retrySsh(id, trust)
+      return { ok: true }
+    }),
     orca.panels.handle('fleet.retry', (input) => {
       const id = input && typeof input === 'object' && typeof input.id === 'string' ? input.id : null
       if (!id) throw Object.assign(new Error('fleet.retry needs { id }'), { code: 'invalid_params' })
@@ -376,7 +347,7 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
     settings = next
     if (language.apply(next.language)) languageChanged()
     activePoller.updateSettings(next)
-    syncPublishing()
+    readings.syncProcesses()
   }
   disposables.push(orca.settings.onDidChange(() => void reloadSettings()))
   // "Show Fleet Monitor", run by the status bar item. Orca stops a worker that registers a command
@@ -397,56 +368,21 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
     )
   }
 
-
-  // The beacon has its own timer so a slow or hung CLI call never delays it.
-  let seq = 0
-  let stopped = false
-  let preparing = false
-  const takeSample = (): void => {
-    if (stopped) return
-    const sample = deps.sampler.sample()
-    syncPublishing()
-    if (settings.beacon) {
-      seq += 1
-      const line = encodeBeacon(sample, {
-        run: runId,
-        seq,
-        intervalMs: BEACON_INTERVAL_MS,
-        processes: processes?.unavailable?.() ? 'unavailable' : publishingProcesses(),
-        version: deps.version ?? null
-      })
-      if (line) orca.log(line)
+  // The readings have their own timers, so a slow or hung CLI call never delays them.
+  const readings = new Readings({
+    ...deps,
+    processes,
+    run: runId,
+    version: deps.version ?? null,
+    write: (line) => orca.log(line),
+    publishing: () => settings.beacon,
+    watching: () => activePoller.mode() === 'fast',
+    onSample: () => activePoller.onLocalSample(),
+    onTable: (table) => {
+      noteTable(table)
+      activePoller.onLocalProcesses()
     }
-    activePoller.onLocalSample()
-  }
-  const sampleNow = (): void | Promise<void> => {
-    const prepare = deps.sampler.prepare
-    if (!prepare) {
-      takeSample()
-      return
-    }
-    // One sample per read. A read still running (each command has a 2 s timeout) takes this
-    // tick's sample when it ends; one that somehow never ends is not waited for past
-    // PREPARE_WAIT_MS, so the beacon never stops.
-    if (preparing) return
-    preparing = true
-    return new Promise<void>((resolve) => {
-      let done = false
-      const finish = (): void => {
-        if (done) return
-        done = true
-        preparing = false
-        deps.clearTimeout(timer)
-        takeSample()
-        resolve()
-      }
-      const timer = deps.setTimeout(finish, PREPARE_WAIT_MS)
-      prepare.call(deps.sampler).then(finish, finish)
-    })
-  }
-  const sampleTimer = deps.setInterval(() => void sampleNow(), BEACON_INTERVAL_MS)
-  const processTimer = deps.setInterval(() => void publishProcesses(), PROCESS_INTERVAL_MS)
-  syncPublishing()
+  })
   const tickTimer = deps.setInterval(() => activePoller.tick(), TICK_MS)
   activePoller.tick()
   scheduleStatus()
@@ -458,19 +394,16 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
     statusBar: () => lastStatus,
     headless,
     idleWhenSlow,
-    sampleNow,
+    sampleNow: () => readings.sampleNow(),
     alerts,
     stop: async () => {
-      stopped = true
-      deps.clearInterval(sampleTimer)
-      deps.clearInterval(processTimer)
+      readings.stop()
       deps.clearInterval(tickTimer)
-      processStopped = true
-      processes?.stop()
       deps.dispose?.()
       if (statusTimer !== null) deps.clearTimeout(statusTimer)
       activeBridge.dispose()
       activePoller.stop()
+      ssh?.stop()
       runner.stop()
       for (const d of disposables) d.dispose()
     }

@@ -1,0 +1,7 @@
++-o AGXAcceleratorG13X  <class AGXAcceleratorG13X, id 0x100000b38, registered, matched, active, busy 0 (1660 ms), retain 70>
+    {
+      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=2995568640,"Tiler Utilization %"=1,"recoveryCount"=0,"lastRecoveryTime"=0,"Renderer Utilization %"=1,"TiledSceneBytes"=1114112,"Device Utilization %"=1,"SplitSceneCount"=0,"Allocated PB Size"=39714816,"In use system memory"=235847680}
+      "model" = "Apple M1 Max"
+      "gpu-core-count" = 32
+      "IOClass" = "AGXAcceleratorG13X"
+    }

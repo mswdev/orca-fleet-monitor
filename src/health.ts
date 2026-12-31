@@ -1,5 +1,9 @@
-// Health levels from CPU and memory thresholds, and for a Mac from its own memory reading.
+// Health levels from CPU and memory thresholds, for a Mac from its own memory reading, and from the
+// disks (whose rule is panel/disks.mjs's, shared with the panel).
+import { oneLine } from './bounds.ts'
 import type { Health, HealthLevel, HealthThresholds, MachineState, MacMemory } from './model.ts'
+import type { Disk } from '../panel/disks.mjs'
+import { diskSize } from '../panel/format.mjs'
 import { t } from '../panel/i18n.mjs'
 
 export const HEALTH_ORDER: readonly HealthLevel[] = ['ok', 'busy', 'strained', 'critical']
@@ -140,14 +144,21 @@ function memoryParts(memory: MemoryInput, thresholds: HealthThresholds, rules: M
   return parts
 }
 
-/** The worse of the CPU and memory levels, with the reasons that set it. Only measured CPU is
+/** A disk's name, fit for one line of a reason or an alert; empty for one that has none. */
+export function diskName(disk: Disk): string {
+  return oneLine(disk.name ?? '')
+}
+
+/** The worst of the CPU, memory and disk levels, with the reasons that set it. Only measured CPU is
  *  judged: an estimate from the load average (`source: 'load'`, the basic tier) never sets a
- *  level, so a basic machine is judged on its memory alone. */
+ *  level, so a basic machine is judged on its memory alone. `disk` is the machine's worst one, where
+ *  disks are judged and it reports them. */
 export function assessHealth(
   input: {
     online: boolean
     cpu: { percent: number | null; source: string | null }
     memory: MemoryInput | null
+    disk?: Disk | null
   },
   settings: HealthSettings,
   rules: MemoryRules = DEFAULT_MEMORY_RULES
@@ -172,6 +183,11 @@ export function assessHealth(
       parts.push(...memoryRules)
     }
   }
+  const disk = input.disk ?? null
+  if (disk) {
+    const name = diskName(disk)
+    parts.push({ level: disk.level, reason: disk.level === 'ok' ? '' : t(name ? 'reason.disk' : 'reason.startupDisk', { name, pct: disk.usedPct, free: diskSize(disk.freeBytes) }) })
+  }
   if (parts.length === 0) {
     return { level: 'unknown', reasons: ['no data yet'], cpu, memory }
   }
@@ -180,7 +196,8 @@ export function assessHealth(
     level: worst.level,
     reasons: parts.filter((p) => p.level === worst.level && p.reason).map((p) => p.reason),
     cpu,
-    memory
+    memory,
+    ...(disk ? { disk: disk.level } : {})
   }
 }
 

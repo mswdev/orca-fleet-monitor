@@ -674,7 +674,7 @@ describe('memory readings in the poller', () => {
     const from = sim.time.now()
     while (sim.lost.length === 0 && sim.time.now() - from < 60_000) await sim.advance(500)
     assert.ok(sim.time.now() - from <= 31_000, `told ${sim.time.now() - from} ms after it stopped`)
-    assert.equal(sim.lost[0]!.summary, 'memory pressure 72% of 32 GB')
+    assert.equal(sim.lost[0]!.summary, 'memory pressure 72%, 32 GB of RAM')
     await sim.advance(40_000)
     const tries = sim.gaps(isRemoteDiag, from)
     assert.ok(tries[0]! <= 31_000, `retried soon in watch mode (${tries.join(', ')})`)

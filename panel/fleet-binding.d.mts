@@ -1,7 +1,8 @@
 // Types for fleet-binding.mjs: what a Fleet Monitor view is given. A machine is the worker's
 // MachineState (src/model.ts) plus its history in columns; toFleet() turns a view into the
 // panel's model, shaped like the design's sample FLEET object.
-import type { CliInfo, FleetMode, FleetThresholds, HealthLevel, HealthThresholds, HistoryColumns, MachineView, ProcessList } from '../src/model.ts'
+import type { Disk } from './disks.mjs'
+import type { CliInfo, FleetMode, FleetThresholds, HealthLevel, HealthThresholds, HistoryColumns, MachineView, ProcessList, SshProblem, SshView } from '../src/model.ts'
 
 export const HEARTBEAT_MS: number
 export const HISTORY_SLOTS: number
@@ -27,6 +28,10 @@ export type FleetReadyView = {
   fahrenheit?: boolean
   /** The overview's "Star on GitHub" link; shown when true or absent. */
   starLink?: boolean
+  /** A GPU line on the machine cards; none when false or absent. */
+  gpuOnCards?: boolean
+  /** Disks on the cards and on a machine's page; none when false or absent. */
+  diskSpace?: boolean
   /** Machines the worker left out to fit its answer cap. */
   omitted?: number
   /** The worker's clock minus this frame's, from the newest answer or post. */
@@ -42,6 +47,9 @@ export type FleetBinding = {
   refresh(): Promise<void>
   /** "Retry connection": true when the worker took the request. */
   retry(id: string): Promise<boolean>
+  /** Reads a machine over SSH at `address`, or stops that with ''. False: not an address it can
+   *  use; null: it could not be kept. */
+  ssh(id: string, address: string, trust?: string): Promise<boolean | null>
   /** One machine's processes (`fleet.processes`), or `{ state: 'error', error }`. */
   processes(id: string): Promise<ProcessList | { state: 'error'; error: string; machineId: string }>
   /** Asks for one machine's processes now and every `intervalMs` while the panel is visible;
@@ -78,6 +86,9 @@ export type WorkspaceModel = { id: string; name: string; repo: string; cpuPct: n
 /** `command` is null when neither the machine's name nor its id can go into a command safely.
  *  `mac`: the machine is a Mac, where Fleet Monitor also adds RAM in use, swap and pressure. */
 export type InstallHint = { reason: 'absent' | 'installed' | 'quiet'; command: string | null; launcher?: 'orca' | 'orca-ide'; mac?: boolean }
+/** Reading it over SSH: `address` is null until it is turned on, `suggested` is what to offer. */
+/** `waiting`: an address is kept, and the machine is offline. */
+export type SshModel = { address: string | null; suggested: string; state: SshView['state'] | 'waiting'; problem: (SshProblem & { command?: string }) | null }
 /** `peakAt`: when the peak was (its first time), worker clock. */
 export type Stats = { avg: number; peak: number; peakAt: number | null }
 /** One wall-clock minute of readings: their mean time, mean, lowest and highest. `key` is the
@@ -195,6 +206,8 @@ export type MachineModel = {
   orca: { cpuPct: number; memBytes: number | null } | null
   workspaces: WorkspaceModel[]
   install: InstallHint | null
+  /** Offered to a basic machine, and shown on one an address is kept for; null elsewhere. */
+  ssh: SshModel | null
   /** The Fleet Monitor it runs, against the newest any machine runs; null where it runs none (basic
    *  tier, offline). `version` is null for one older than FIRST_VERSIONED, which does not say;
    *  `newestOn` names a machine running `newest` when this one is behind; `update` is the command,
@@ -245,13 +258,32 @@ export type DiskModel = {
   ioAgeSec: number | null
   read: Series
   write: Series
-  /** Every local volume (1.4), the main one first; empty where they are not reported. */
-  volumes: VolumeModel[]
+  /** Every local disk (disks.mjs), the main one first, named as the machine shows it ("Macintosh
+   *  HD", "/home", "Data (D:)"); empty where none is reported. */
+  volumes: Disk[]
 }
-/** One local volume: its name as the machine shows it ("Macintosh HD", "/home", "Data (D:)"). */
-export type VolumeModel = { name: string; totalBytes: number; usedBytes: number; usedPct: number; main: boolean }
-export const MAX_VOLUMES: number
-export type GpuModel = { pct: number; ageSec: number | null } & Series
+/** `pct` and its series are the busiest GPU's, of however many `devices` there are (at least one);
+ *  null where none says how busy it is. */
+export type GpuModel = { pct: number | null; ageSec: number | null; rule: null; devices: GpuDeviceModel[] } & Series
+/** One GPU (1.7): each figure null where its machine does not give it. A machine that gives only one
+ *  percentage has one, with nothing else but the machine's GPU temperature. */
+export type GpuDeviceModel = {
+  id: string | null
+  name: string | null
+  pct: number | null
+  /** Of its own memory; on Apple silicon, what it uses of the Mac's, with no total. */
+  memUsedBytes: number | null
+  memTotalBytes: number | null
+  memPct: number | null
+  tempC: number | null
+  /** At rest with its sensors off, so it has no temperature. */
+  off: boolean
+  powerW: number | null
+  powerLimitW: number | null
+  clockMhz: number | null
+  cores: number | null
+  rule: null
+} & Series
 /** Whole °C. `cpuZone`: the CPU figure is an ACPI thermal zone (Windows). `gpuOff`: the GPU has
  *  sensors but is at rest with them off, so it has no figure. */
 export type TempModel = { cpuC: number | null; gpuC: number | null; cpuZone: boolean; gpuOff: boolean; ageSec: number | null }
@@ -341,6 +373,10 @@ export type FleetModel = {
   fahrenheit: boolean
   /** The overview's "Star on GitHub" link (the person's setting). */
   starLink: boolean
+  /** A GPU line on the machine cards (the person's setting). */
+  gpuOnCards: boolean
+  /** Disks on the cards and on a machine's page (the person's setting). */
+  diskSpace: boolean
   /** The CLI cannot be found or run, or listing paired machines with it failed. */
   cliError: string | null
   /** What a person types for Orca's CLI here. */

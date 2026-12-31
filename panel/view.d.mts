@@ -1,13 +1,13 @@
 // Types for view.mjs.
 import type { FleetBinding, FleetModel } from './fleet-binding.mjs'
-import type { OrderStore } from './reorder.mjs'
+import type { ListStore, OrderName } from './reorder.mjs'
 
 export const PAIR_PATH: string
 export const REPOSITORY_URL: string
 
 export type FleetViewOptions = {
   /** `watchProcesses` feeds a machine's Activity tab; without it the list stays loading. */
-  binding: Pick<FleetBinding, 'current' | 'subscribe' | 'retry' | 'refresh'> & Partial<Pick<FleetBinding, 'watchProcesses'>>
+  binding: Pick<FleetBinding, 'current' | 'subscribe' | 'retry' | 'refresh'> & Partial<Pick<FleetBinding, 'watchProcesses' | 'ssh'>>
   /** This frame's clock; Date.now when not given. */
   now?: () => number
   setInterval?: (fn: () => void, ms: number) => unknown
@@ -21,8 +21,11 @@ export type FleetViewOptions = {
   clock?: () => number
   /** True when the person asked for reduced motion (or it cannot be told): nothing moves. */
   reducedMotion?: () => boolean
-  /** Where the overview's order of cards is kept; the frame's localStorage when not given. */
-  order?: OrderStore
+  /** Where the orders of the cards and of a machine's sections are kept; the frame's localStorage
+   *  when not given. */
+  orders?: Record<OrderName, ListStore>
+  /** Where the folded sections of a machine's page are kept, for every machine; as `orders`. */
+  folds?: ListStore
 }
 
 /** The span every chart shows, in ms. */

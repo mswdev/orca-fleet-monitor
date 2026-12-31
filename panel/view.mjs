@@ -5,24 +5,34 @@
 // text nodes or attribute values; see dom.mjs.
 import {
   arrangeRows,
+  batteryPart,
+  cardDisk,
+  diskAria,
+  diskFigure,
+  diskList,
+  diskPart,
   FIRST_ROWS,
+  foldFigure,
+  fullRow,
+  fullTone,
   matchesSpoken,
   matchRows,
-  processesSection,
+  networkPart,
+  processesPart,
   segControl,
   SORT_SPOKEN,
   suggestLine,
   TAB_IDS,
   TAB_PANEL_ID,
-  tilesSection,
   toActivityModel
 } from './activity.mjs'
 import { chartSlot, createCharts } from './chart-view.mjs'
 import { frameOf } from './charts.mjs'
+import { worstDisk } from './disks.mjs'
 import { copyText, h, morphChildren, s, selectText } from './dom.mjs'
-import { FIRST_VERSIONED, HISTORY_SLOTS, INSTALL_SOURCE, MAX_CORES_DRAWN, SLOT_MS, toFleet } from './fleet-binding.mjs'
+import { FIRST_VERSIONED, HISTORY_SLOTS, INSTALL_SOURCE, LEVEL_LABELS, MAX_CORES_DRAWN, SLOT_MS, toFleet } from './fleet-binding.mjs'
 import { createMotion } from './motion.mjs'
-import { createCardDrag, createOrderStore, inOrder, mergeOrder, moved, revealCard } from './reorder.mjs'
+import { cardId, cardsIn, createCardDrag, createFoldStore, createOrderStores, fillOrder, inOrder, mergeOrder, moveAmong, moved, revealCard } from './reorder.mjs'
 import { ago, agoShort, duration, fillAgo, gb, loads, pct, share, size, temperature } from './format.mjs'
 import { joinReasons, t } from './i18n.mjs'
 
@@ -68,6 +78,7 @@ function icon(body, extra = {}) {
 const iconPlus = () => icon(s('path', { d: 'M8 3v10M3 8h10' }))
 const iconBack = () => icon(s('path', { d: 'M10 3L5 8l5 5' }))
 const iconDownload = () => icon(s('path', { d: 'M8 2v8M4.5 6.5L8 10l3.5-3.5M3 13.5h10' }), { class: 'fm-flex-none' })
+const iconTerminal = () => icon([s('rect', { x: 2, y: 3, width: 12, height: 10, rx: 1.5 }), s('path', { d: 'M4.5 6.5L6.5 8l-2 1.5M8.5 10h3' })], { class: 'fm-flex-none' })
 const iconChevron = () => icon(s('path', { d: 'M6 3l5 5-5 5' }), { class: 'fm-chevron' })
 const iconInfo = () =>
   icon([s('circle', { cx: 8, cy: 8, r: 5.5 }), s('path', { d: 'M8 7.25v3.5M8 5.25h.01' })], { class: 'fm-flex-none' })
@@ -164,9 +175,12 @@ function coresText(m) {
   return m.cores ? t('view.cores', { count: m.cores }) : ''
 }
 
+/** Memory in use of all there is: "12.4 / 32 GB", or "12.4/32 GB" where there is little room. */
+const usedOf = (used, total, spaced = true) => `${gb(used)}${spaced ? ' / ' : '/'}${gb(total)} GB`
+
 function memText(m, spaced) {
   if (m.mem.usedBytes === null || m.mem.totalBytes === null) return ''
-  return `${gb(m.mem.usedBytes)}${spaced ? ' / ' : '/'}${gb(m.mem.totalBytes)} GB`
+  return usedOf(m.mem.usedBytes, m.mem.totalBytes, spaced)
 }
 
 /** Beside the memory figure: used / total, or for a pressure reading only how much RAM there is
@@ -207,7 +221,16 @@ function summaryText(fleet) {
   if (fleet.state === 'loading') return t('view.summary.loading')
   if (fleet.state === 'error') return t('view.summary.error')
   if (fleet.remotes === 0) return fleet.cliError ? t('view.summary.cliError') : t('view.summary.nothingPaired')
-  return t('view.summary.online', { online: fleet.online, total: fleet.total })
+  return [t('view.summary.online', { online: fleet.online, total: fleet.total }), elevatedCount(fleet)]
+}
+
+/** How many machines are at the highest level, where that is Strained or Critical: a card can be off
+ *  the screen. */
+function elevatedCount(fleet) {
+  const health = ['critical', 'strained'].find((l) => fleet.machines.some((m) => m.health === l))
+  if (!health) return null
+  const count = fleet.machines.filter((m) => m.health === health).length
+  return [' · ', h('span', { class: 'fm-elevated', data: { health } }, t('view.summary.elevated', { count, level: LEVEL_LABELS[health] }))]
 }
 
 function overviewHeader(fleet, ui) {
@@ -269,8 +292,15 @@ function lostNote(tagName, className, m, now) {
   return lost.lastReadingAt === null ? h(tagName, props, template) : since(tagName, props, template, lost.lastReadingAt, now)
 }
 
-/** `now` is the worker's clock, as the card's own "Last seen" text uses. */
-function cardAria(m, now) {
+/** A card's GPU line for a screen reader: the GPU, or the busiest of several. */
+function gpuAria(gpu) {
+  const count = gpu.devices.length
+  return count > 1 ? t('view.aria.gpuBusiest', { count, pct: pct(gpu.pct) }) : t('view.aria.gpu', { pct: pct(gpu.pct) })
+}
+
+/** `now` is the worker's clock, as the card's own "Last seen" text uses; `gpu`, the GPU line's
+ *  reading, and `disk`, the disk line's, where the card has them. */
+function cardAria(m, now, gpu, disk) {
   if (m.status === 'connecting') return t('view.aria.connecting', { name: m.name })
   const lost = m.lost
     ? m.lost.lastReadingAt === null
@@ -288,7 +318,8 @@ function cardAria(m, now) {
     : m.cpu.pct === null
       ? t('view.aria.cpuUnknown')
       : t('view.aria.cpu', { pct: pct(m.cpu.pct) })
-  const mem = memAria(m)
+  const more = [gpu ? gpuAria(gpu) : null, disk ? diskAria(disk) : null]
+  const mem = [memAria(m), ...more].filter(Boolean).join(t('punct.comma'))
   const why = m.reasons.length > 0 ? t('view.aria.why', { why: joinReasons(m.reasons) }) : ''
   const outdated = m.fleetMonitor?.outdated ? t('view.aria.outdated') : ''
   const o = m.orcaVersion
@@ -331,18 +362,26 @@ function skeletonMetrics() {
   return h('div', { class: 'fm-skel-row' }, column('30px'), column('44px'))
 }
 
-/** `drag`: whether this card is the one lifted, and whether there are others to move it among
- *  (a lifted card follows the pointer, so it never slides like the rest). */
-function card(m, now, drag = { lifted: false, movable: false }) {
+const MOVE_KEYS = 'Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight'
+
+/** What can be moved: its id in the order, and whether it is the one lifted. */
+const movable = (id, lifted) => ({ 'data-move': id, 'data-dragging': lifted ? '' : null })
+
+/** `fleet`: for the settings of what a card shows. `drag`: whether this card is the one lifted, and
+ *  whether there are others to move it among. */
+function card(m, now, fleet, drag) {
+  const gpu = fleet.gpuOnCards && m.gpu && m.gpu.pct !== null ? m.gpu : null
+  const disk = fleet.diskSpace && m.disk ? worstDisk(m.disk.volumes) : null
   const props = {
     type: 'button',
     'data-key': `card:${m.id}`,
-    'data-flip': drag.lifted ? null : '',
-    'data-dragging': drag.lifted ? '' : null,
+    ...movable(m.id, drag.lifted),
+    'data-flip': '',
+    'data-grip': '',
     'data-action': 'open',
     'data-id': m.id,
-    'aria-label': cardAria(m, now),
-    'aria-keyshortcuts': drag.movable ? 'Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight' : null
+    'aria-label': cardAria(m, now, gpu, disk),
+    'aria-keyshortcuts': drag.among ? MOVE_KEYS : null
   }
   if (m.status === 'connecting') {
     return h(
@@ -380,10 +419,12 @@ function card(m, now, drag = { lifted: false, movable: false }) {
     m.lost ? h('span', { class: 'fm-lost-line', data: { health: m.lost.level } }, m.lost.label, ' · ', lostNote('span', 'fm-lost-note', m, now)) : null,
     h(
       'span',
-      { class: 'fm-metrics' },
+      { class: gpu ? 'fm-metrics fm-metrics--three' : 'fm-metrics' },
       metric('CPU', m.cpu.pct, m.cpu.estimated ? (m.cpu.pct === null ? t('view.noEstimate') : t('view.estimate')) : coresText(m), m.cpu.tone, spark(m.cpu, now, 'spark:cpu')),
-      metric(m.mem.label, m.mem.reliable ? m.mem.pct : null, memSub(m, false), m.mem.tone, spark(m.mem, now, 'spark:mem'), pressureMarker(m))
+      metric(m.mem.label, m.mem.reliable ? m.mem.pct : null, memSub(m, false), m.mem.tone, spark(m.mem, now, 'spark:mem'), pressureMarker(m)),
+      gpu ? metric('GPU', gpu.pct, gpu.devices.length > 1 ? t('view.gpu.busiest', { count: gpu.devices.length }) : '', 'ok', spark(gpu, now, 'spark:gpu')) : null
     ),
+    disk ? cardDisk(disk) : null,
     cardOrca(m)
   )
 }
@@ -453,11 +494,10 @@ function overview(fleet, ui, now) {
     return nodes
   }
   // In the person's order: the one being dragged, else the one kept (reorder.mjs).
-  const movable = fleet.machines.length > 1
-  const machines = inOrder(fleet.machines, ui.drag?.order ?? ui.order)
-  nodes.push(h('div', { class: 'fm-grid', 'data-key': 'grid' }, machines.map((m) => card(m, now, { lifted: ui.drag?.id === m.id, movable }))))
-  // Where a moved card went, for screen readers; present before any move, so the change is heard.
-  nodes.push(h('p', { class: 'fm-sr', role: 'status', 'aria-live': 'polite', 'data-key': 'order-status' }, ui.orderSpoken))
+  const among = fleet.machines.length > 1
+  const machines = inOrder(fleet.machines, ui.drag?.order ?? ui.orders.machines)
+  nodes.push(h('div', { class: 'fm-grid', 'data-key': 'grid' }, machines.map((m) => card(m, now, fleet, { lifted: ui.drag?.id === m.id, among }))))
+  nodes.push(orderStatus(ui))
   if (fleet.remotes === 0) nodes.push(fleet.cliError ? cliProblemBlock(fleet) : emptyBlock())
   else if (fleet.cliError) {
     nodes.push(h('p', { class: 'fm-notice', role: 'status', 'data-key': 'cli-error' }, t('view.cliErrorNotice', { error: fleet.cliError })))
@@ -472,6 +512,10 @@ function overview(fleet, ui, now) {
   if (foot) nodes.push(foot)
   return nodes
 }
+
+/** Where a moved card or section went, for screen readers; present before any move, so the change is
+ *  heard. */
+const orderStatus = (ui) => h('p', { class: 'fm-sr', role: 'status', 'aria-live': 'polite', 'data-key': 'order-status' }, ui.orderSpoken)
 
 /**
  * The quiet "Star on GitHub" link, below everything. Where this computer has the GitHub CLI, a
@@ -514,11 +558,8 @@ function detailHeader(m, now, act, tab) {
   if (m.status === 'connecting') subtitle = h('p', { class: 'fm-summary' }, t('view.connecting'))
   else if (!m.online) {
     subtitle = m.lastSeenAt === null ? h('p', { class: 'fm-summary' }, t('view.notReached')) : since('p', { class: 'fm-summary' }, t('view.lastSeen'), m.lastSeenAt, now)
-  } else if (m.updatedAt === null) subtitle = h('p', { class: 'fm-summary' }, m.tier === 'basic' ? t('view.basicStats') : t('view.waiting'))
-  else subtitle = since('p', { class: 'fm-summary' }, m.tier === 'basic' ? t('view.basicUpdated') : t('view.updated'), m.updatedAt, now)
-  const why = joinReasons(m.reasons)
-  const reasons =
-    m.online && m.reasons.length > 0 ? h('p', { class: 'fm-summary fm-reasons', data: { health: m.health }, title: why }, t('view.reasons', { level: m.healthLabel, why })) : null
+  } else if (m.updatedAt === null) subtitle = h('p', { class: 'fm-summary' }, t('view.waiting'))
+  else subtitle = since('p', { class: 'fm-summary' }, t('view.updated'), m.updatedAt, now)
   return h(
     'header',
     { class: 'fm-top fm-top--detail', 'data-key': `detail-top:${m.id}` },
@@ -531,13 +572,70 @@ function detailHeader(m, now, act, tab) {
       'div',
       { class: 'fm-detail-id' },
       h('div', { class: 'fm-detail-name-row' }, dot(m), h('h1', { class: 'fm-detail-name', title: m.name }, m.name), tag(m.tag)),
-      subtitle,
-      reasons
+      subtitle
     ),
     m.online ? level(m.health, m.healthLabel) : m.lost ? level(m.lost.level, m.lost.label) : h('span', { class: 'fm-state' }, m.status === 'connecting' ? t('view.connecting') : t('view.offline')),
     act?.tabs ? segControl(m.name, tab) : null
   )
 }
+
+/** Why the machine is at its level, in full: under the header on both tabs, and gone with the page as
+ *  it scrolls. */
+function reasonsLine(m) {
+  if (!m.online || m.reasons.length === 0) return null
+  return h('p', { class: 'fm-reasons', data: { health: m.health }, 'data-key': 'reasons' }, t('view.reasons', { level: m.healthLabel, why: joinReasons(m.reasons) }))
+}
+
+/**
+ * A part of a machine's page. Its heading is a button that folds it to one line: its name, its main
+ * figure and the level that figure is at, so a fold never hides that something is wrong. The
+ * heading's line is also what it is moved by. `id` is what is remembered of both, for every machine:
+ * no two sections share one, on either tab. `kind` is how it is laid out: in one of Overview's two
+ * columns, or on Activity beside the other small ones, or across the page. `tools` go in the
+ * heading's line; they and `body` are there only while it is open.
+ */
+function section(ui, { id, key = id, kind = 'fm-lane', title, label = title, sub = '', tone = null, figure = null, tools = null }, body) {
+  const open = !ui.folded.includes(id)
+  const elevated = tone !== null && tone !== 'ok'
+  const head = h(
+    'div',
+    { class: 'fm-section-head', 'data-grip': '' },
+    h(
+      'h2',
+      {},
+      h(
+        'button',
+        { type: 'button', class: 'fm-fold fm-ghost', 'data-action': 'fold', 'data-id': id, 'aria-expanded': open ? 'true' : 'false', 'aria-keyshortcuts': MOVE_KEYS },
+        h('span', { class: 'fm-fold-title' }, title),
+        iconChevron(),
+        open ? null : h('span', { class: 'fm-fold-line' }, elevated ? level(tone, LEVEL_LABELS[tone]) : null, figure)
+      )
+    ),
+    open && sub ? h('span', { class: 'fm-sub' }, sub) : null
+  )
+  return h(
+    'section',
+    { class: ['fm-section', kind, open ? '' : 'is-folded'], data: { tone }, 'aria-label': label, 'data-key': key, ...movable(id, ui.drag?.id === id) },
+    tools ? h('div', { class: 'fm-section-top' }, head, open ? tools : null) : head,
+    open ? body() : null
+  )
+}
+
+/** A tab's sections in their usual order, on this machine: the ones it lacks too (one GPU at least),
+ *  so a kept order always has a place for them. */
+function usualOrder(m, tab) {
+  // One disk is a small section like the rest; several are a list, which goes after them.
+  if (tab === 'activity') return ['network', 'disk', 'battery', 'volumes', 'processes']
+  const gpus = Math.max(1, m.gpu?.devices.length ?? 0)
+  return ['cpu', 'memory', 'disks', 'system', ...Array.from({ length: gpus }, (_, i) => `gpu:${i + 1}`), 'workspaces']
+}
+
+/** A tab's order: the one kept, with the section `drag` moves where that has it. */
+function sectionOrder(ui, m, tab, drag = ui.drag) {
+  const order = fillOrder(ui.orders[tab], usualOrder(m, tab))
+  return drag ? moveAmong(order, drag.order, drag.id) : order
+}
+const foldPct = (value) => foldFigure(value === null ? '–' : `${pct(value)}%`)
 
 /** At the top of a detail screen: this machine stopped answering, or its readings stopped, while
  *  its memory was elevated, with its last reading. */
@@ -646,12 +744,10 @@ function estimateNote(m) {
   )
 }
 
-function cpuSection(m, now) {
-  const sub = [coresText(m), m.cpu.estimated ? (m.cpu.pct === null ? t('view.noEstimate') : t('view.estimate')) : ''].filter(Boolean).join(' · ')
-  return h(
-    'section',
-    { class: 'fm-section', data: { tone: m.cpu.tone }, 'aria-label': 'CPU', 'data-key': 'cpu' },
-    h('div', { class: 'fm-section-head' }, h('h2', {}, 'CPU'), sub ? h('span', { class: 'fm-sub' }, sub) : null),
+function cpuSection(m, ui, now) {
+  const estimate = m.cpu.estimated ? (m.cpu.pct === null ? t('view.noEstimate') : t('view.estimate')) : ''
+  const figure = [estimate ? h('span', { class: 'fm-sub' }, estimate) : null, foldPct(m.cpu.pct)]
+  return section(ui, { id: 'cpu', title: 'CPU', sub: [coresText(m), estimate].filter(Boolean).join(' · '), tone: m.cpu.tone, figure }, () => [
     h('div', { class: 'fm-reading' }, big(m.cpu.pct, true), h('span', { class: 'fm-sub' }, statsText(m.cpu.stats))),
     estimateNote(m),
     chart(m.cpu, m.cpu.estimated ? t('view.cpuEstimate') : 'CPU', chartLabel(m.cpu.estimated ? t('view.cpuEstimate') : 'CPU', m.cpu.pct, m.cpu.stats), now, 'chart:cpu'),
@@ -660,7 +756,7 @@ function cpuSection(m, now) {
       : m.cpu.coresHidden > 0
         ? h('p', { class: 'fm-note', 'data-key': 'cores-hidden' }, t('view.coresHidden', { max: MAX_CORES_DRAWN }))
         : null
-  )
+  ])
 }
 
 /** Page rates as a person reads them: "12", "0.4", "<0.1". */
@@ -713,17 +809,16 @@ function winRows(m) {
 /** Why a machine shows memory pressure rather than RAM in use: install, enable, quiet, update, own. */
 const pressureNote = (why) => t(`view.pressureNote.${why}`)
 
-function memorySection(m, now, suggest = null) {
+function memorySection(m, ui, now, suggest = null) {
   const value = m.mem.reliable ? m.mem.pct : null
   // A Mac's own reading, or a Windows computer's: RAM in use, as Activity Monitor or Task Manager.
   const used = m.mem.kind === 'used' || Boolean(m.mem.win)
-  // With the install row on screen, it says what installing adds; the note does not repeat it.
+  // The row for full readings says what installing adds, and a machine read over SSH may not be able
+  // to: the note says neither.
   const note =
-    m.mem.kind === 'pressure' && m.mem.pressureNote ? (m.mem.pressureNote === 'install' && m.install ? '' : pressureNote(m.mem.pressureNote)) : null
-  return h(
-    'section',
-    { class: 'fm-section', data: { tone: m.mem.tone }, 'aria-label': m.mem.label, 'data-key': 'memory' },
-    h('div', { class: 'fm-section-head' }, h('h2', {}, m.mem.label), h('span', { class: 'fm-sub' }, memSub(m, true))),
+    m.mem.kind === 'pressure' && m.mem.pressureNote ? (m.mem.pressureNote === 'install' && (m.install || m.ssh) ? '' : pressureNote(m.mem.pressureNote)) : null
+  const figure = [pressureMarker(m), foldPct(value)]
+  return section(ui, { id: 'memory', title: m.mem.label, sub: memSub(m, true), tone: m.mem.tone, figure }, () => [
     h('div', { class: 'fm-reading' }, big(value, true), used ? h('span', { class: 'fm-sub' }, t('view.used')) : null, h('span', { class: 'fm-sub' }, statsText(m.mem.stats))),
     suggestLine(suggest),
     note !== null ? h('p', { class: 'fm-note', 'data-key': 'pressure-note' }, `${t('view.pressureAsOrca')}${note ? `${t('punct.sentence')}${note}` : ''}`) : null,
@@ -736,14 +831,77 @@ function memorySection(m, now, suggest = null) {
     chart(m.mem, used ? t('view.ramUsed') : m.mem.label, chartLabel(used ? t('view.ramUsed') : m.mem.label, value, m.mem.stats), now, 'chart:mem'),
     used && m.mem.mac ? macRows(m) : null,
     m.mem.win ? winRows(m) : null
-  )
+  ])
 }
 
-function workspacesSection(m) {
-  return h(
-    'section',
-    { class: 'fm-section', 'aria-label': t('view.ws.title'), 'data-key': 'workspaces' },
-    h('h2', {}, t('view.ws.title')),
+/** What a GPU reports besides its use; no row for what it does not. */
+function gpuFacts(gpu, fahrenheit) {
+  const facts = []
+  if (gpu.memPct === null && gpu.memUsedBytes !== null) facts.push({ k: t('view.gpu.memoryUsed'), v: size(gpu.memUsedBytes) })
+  if (gpu.tempC !== null || gpu.off) facts.push({ k: t('view.gpu.temperature'), v: temperature(gpu.tempC, fahrenheit), note: gpu.off ? t('view.temp.idle') : '' })
+  const watts = gpu.powerW === null ? null : gpu.powerW < 10 ? Math.round(gpu.powerW * 10) / 10 : Math.round(gpu.powerW)
+  if (watts !== null) facts.push({ k: t('view.gpu.power'), v: gpu.powerLimitW ? `${watts} / ${Math.round(gpu.powerLimitW)} W` : `${watts} W` })
+  if (gpu.clockMhz !== null) facts.push({ k: t('view.gpu.clock'), v: `${Math.round(gpu.clockMhz)} MHz` })
+  return facts
+}
+
+/** A section for each GPU, in the shape of the CPU's: its use, the last 30 minutes, its memory and
+ *  what else it reports. Numbered where there are several, as two of one model share a name; folded
+ *  by that number, which means the same on every machine. */
+function gpuSections(m, ui, now, fahrenheit) {
+  const devices = m.gpu?.devices ?? []
+  return devices.map((gpu, i) => {
+    const key = `gpu:${gpu.id ?? 'only'}`
+    const title = devices.length > 1 ? `GPU ${i + 1}` : 'GPU'
+    const sub = [gpu.name, gpu.cores ? t('view.cores', { count: gpu.cores }) : ''].filter(Boolean).join(' · ')
+    const facts = gpuFacts(gpu, fahrenheit)
+    // Some never say how busy they are (one shared out in slices, most of Intel's on Linux).
+    const measured = gpu.pct !== null || gpu.stats !== null
+    const label = [title, gpu.name].filter(Boolean).join(t('punct.comma'))
+    // How busy it is has no level; how full its memory is has one, which stays on the folded line.
+    const memTone = fullTone(gpu.memPct ?? 0)
+    // Then there are two figures, each with its label.
+    const load = measured ? foldPct(gpu.pct) : null
+    const labelled = (label, ...value) => h('span', {}, h('span', { class: 'fm-sub' }, `${label} `), value)
+    const figure =
+      memTone === 'ok'
+        ? load
+        : [
+            level(memTone, LEVEL_LABELS[memTone]),
+            labelled(t('bind.memory'), foldFigure(`${pct(gpu.memPct)}%`, memTone), load ? h('span', { class: 'fm-sub', 'aria-hidden': 'true' }, ' ·') : null),
+            load ? labelled(t('view.gpu.load'), load) : null
+          ]
+    return section(ui, { id: `gpu:${i + 1}`, key, title, label, sub, tone: 'ok', figure, kind: 'fm-lane fm-gpu' }, () => [
+      measured
+        ? [
+            h('div', { class: 'fm-reading' }, big(gpu.pct, true), h('span', { class: 'fm-sub' }, statsText(gpu.stats))),
+            chart(gpu, title, chartLabel(title, gpu.pct, gpu.stats), now, `chart:${key}`)
+          ]
+        : null,
+      gpu.memPct !== null || facts.length > 0
+        ? h(
+            'div',
+            { class: 'fm-mem-facts fm-gpu-facts', 'data-key': 'gpu-facts' },
+            gpu.memPct !== null ? fullRow('div', 'gpu-mem', { name: t('bind.memory'), pct: gpu.memPct, space: usedOf(gpu.memUsedBytes, gpu.memTotalBytes) }) : null,
+            facts.length > 0 ? h('dl', { class: 'fm-facts', 'data-key': 'gpu-rows' }, facts.map(factRow)) : null
+          )
+        : null
+    ])
+  })
+}
+
+/** A row for each of the machine's disks; folded, the one its card names. */
+function diskSection(m, ui) {
+  const disks = m.disk?.volumes ?? []
+  if (disks.length === 0) return null
+  const kind = disks.length > 3 ? 'fm-lane' : 'fm-lane fm-short'
+  return section(ui, { id: 'disks', kind, title: t(disks.length > 1 ? 'act.disks' : 'act.disk'), tone: worstDisk(disks).level, figure: diskFigure(disks) }, () => diskList(disks))
+}
+
+function workspacesSection(m, ui) {
+  const [top] = m.workspaces
+  const figure = [h('span', { class: 'fm-sub' }, top.name), foldFigure(share(top.cpuPct))]
+  return section(ui, { id: 'workspaces', title: t('view.ws.title'), figure }, () => [
     h('div', { class: 'fm-ws-head', 'aria-hidden': 'true' }, h('span', {}, t('view.ws.workspace')), h('span', {}, 'CPU'), h('span', {}, t('view.ws.memory'))),
     h(
       'ol',
@@ -759,48 +917,146 @@ function workspacesSection(m) {
         )
       )
     )
-  )
+  ])
 }
 
-/** The install row's words: absent, installed, quiet. On a Mac, installing it also replaces Orca's
- *  memory pressure figure with RAM in use, so its "absent" says so. */
-const installText = (reason, mac) => t(mac && reason === 'absent' ? 'view.install.absentMac' : `view.install.${reason}`)
+// --- full readings from a machine that gives only basic ones: Fleet Monitor there, or SSH ----------
 
-/** The install row's body, drawn closed too (hidden) so the toggle's aria-controls names it. One
- *  install row is shown at a time, so its id is fixed: a machine id is remote text. */
-const INSTALL_BODY_ID = 'fm-install-body'
-
-function installBody(m, ui, open) {
-  const hint = m.install
-  const props = { class: 'fm-install-body', id: INSTALL_BODY_ID, hidden: !open }
-  if (hint.reason === 'installed') {
-    return h('div', props, h('p', {}, t('view.install.installedBody')))
-  }
-  if (hint.reason === 'quiet') {
-    return h(
-      'div',
-      props,
-      h('p', {}, t('view.install.quietBody'))
-    )
-  }
-  if (!hint.command) {
-    // Neither its name nor its id can go into a command safely: say what to do instead.
-    return h(
-      'div',
-      props,
-      h('p', {}, t('view.install.noCommand', { launcher: hint.launcher ?? 'orca', source: INSTALL_SOURCE }))
-    )
-  }
+/** Fleet Monitor on that machine. On a Mac it also replaces Orca's memory pressure figure with RAM
+ *  in use, so its title says so. */
+function installChoice(m, ui) {
+  const { reason, mac, command, launcher } = m.install
   return h(
     'div',
-    props,
-    h('p', {}, t('view.install.run')),
-    commandBox(m, ui, hint.command)
+    {},
+    h('h2', {}, t(mac && reason === 'absent' ? 'view.install.absentMac' : `view.install.${reason}`)),
+    reason === 'installed' ? h('p', {}, t('view.install.installedBody')) : null,
+    reason === 'quiet' ? h('p', {}, t('view.install.quietBody')) : null,
+    command ? [h('p', {}, t('view.install.run')), commandBox(m, ui, command)] : null,
+    // Neither its name nor its id can go into a command safely: say what to do instead.
+    reason === 'absent' && !command ? h('p', {}, t('view.install.noCommand', { launcher: launcher ?? 'orca', source: INSTALL_SOURCE })) : null
   )
 }
 
-/** A command to run on this computer, with a Copy button (the copy action finds it by the machine's
- *  id: its install command, or the update command of an out-of-date one). */
+/**
+ * The one row for this, under the header: what can be done, behind a line that opens; and once a
+ * person has given an address, how that stands. Connected, it is a fact in System instead. Orca
+ * lists no plugins on a machine that runs none (its headless server): SSH is then the only choice.
+ */
+function accessRow(m, ui) {
+  const { install, ssh } = m
+  if (ssh ? ssh.state === 'connected' : !install) return null
+  const row = { role: 'group', tabindex: '-1', 'data-key': 'access' }
+  if (ssh?.address) {
+    const { title, body } = sshText(m)
+    return h(
+      'div',
+      // A key not known yet is a question, not something wrong.
+      { ...row, class: `fm-access${ssh.problem && !ssh.problem.key ? ' fm-access--problem' : ''}`, 'aria-label': title },
+      h('div', { class: 'fm-access-head' }, iconTerminal(), h('span', { class: 'fm-access-text' }, title), sshStop(m, ui)),
+      ssh.problem
+        ? h('div', { class: 'fm-access-body' }, h('p', {}, body), ssh.problem.detail ? h('p', { class: 'fm-error-text' }, ssh.problem.detail) : null, ssh.problem.command ? commandBox(m, ui, ssh.problem.command) : null, sshForm(m, ui))
+        : null
+    )
+  }
+  const open = ui.accessOpen.has(m.id)
+  return h(
+    'div',
+    { ...row, class: 'fm-access', 'aria-label': t('view.access') },
+    h(
+      'button',
+      { type: 'button', class: 'fm-access-toggle fm-ghost', 'data-action': 'access', 'data-id': m.id, 'aria-expanded': open ? 'true' : 'false', 'aria-controls': ACCESS_ID },
+      install ? iconDownload() : iconTerminal(),
+      h('span', { class: 'fm-access-text' }, t('view.access')),
+      iconChevron()
+    ),
+    // Drawn closed too (hidden), so the toggle's aria-controls names it.
+    h(
+      'div',
+      { class: 'fm-access-body', id: ACCESS_ID, hidden: !open },
+      install ? installChoice(m, ui) : null,
+      ssh ? h('div', {}, install ? h('h2', {}, t('view.ssh.offer')) : null, h('p', {}, t('view.ssh.about')), sshForm(m, ui)) : null
+    )
+  )
+}
+const ACCESS_ID = 'fm-access-body'
+
+const PLATFORM_NAMES = { darwin: 'macOS', linux: 'Linux', win32: 'Windows' }
+
+/** How it stands, as a heading, and what to do about it where something is wrong. */
+function sshText(m) {
+  const { address, state, problem } = m.ssh
+  if (!problem) return { title: t(`view.ssh.${state}`, { address }), body: '' }
+  const title = t(`view.ssh.${problem.kind}.title`, { address })
+  if (problem.key) return { title, body: t('view.ssh.host-key.compare', { name: m.name }) }
+  if (problem.kind !== 'mismatch') return { title, body: t(`view.ssh.${problem.kind}.body`) }
+  const say = { platform: (p) => PLATFORM_NAMES[p] ?? p, cores: String, memory: size }[problem.figure]
+  return { title, body: t(`view.ssh.mismatch.${problem.figure}`, { name: m.name, there: say(problem.there), orca: say(problem.orca) }) }
+}
+
+/** The address field and Connect (Enter connects too); or a key that is not known yet, and "Trust
+ *  and connect". */
+function sshForm(m, ui) {
+  const { busy, stopping } = ui.ssh
+  const error = stopping ? '' : ui.ssh.error
+  const key = m.ssh.problem?.key
+  const button = (action, text, says = null) =>
+    h('button', { type: 'button', class: 'fm-btn fm-ghost', 'data-action': action, 'data-id': m.id, 'aria-disabled': busy ? 'true' : null, 'aria-describedby': says }, busy && !stopping ? t('view.connecting') : text)
+  return h(
+    'div',
+    { class: 'fm-ssh-form', 'data-key': key ? 'ssh-key' : 'ssh-form' },
+    key
+      ? [h('code', { id: SSH_KEY_ID }, key), button('ssh-trust', t('view.ssh.trust'), SSH_KEY_ID)]
+      : [
+          h(
+            'label',
+            {},
+            t('view.ssh.address'),
+            h('input', {
+              type: 'text',
+              class: 'fm-ssh-input',
+              'data-input': 'ssh',
+              placeholder: 'user@host',
+              maxlength: 255,
+              autocomplete: 'off',
+              autocapitalize: 'off',
+              spellcheck: 'false',
+              'aria-invalid': error ? 'true' : null,
+              'aria-describedby': error ? SSH_ERROR_ID : null
+            })
+          ),
+          button('ssh-connect', t('view.ssh.connect'))
+        ],
+    error ? h('p', { class: 'fm-ssh-error', id: SSH_ERROR_ID }, error) : null
+  )
+}
+const noSsh = () => ({ text: null, busy: false, stopping: false, error: '' })
+const SSH_KEY_ID = 'fm-ssh-key'
+const SSH_ERROR_ID = 'fm-ssh-error'
+
+/** How it stands, said as it changes: on the page before it does, wherever its row is. */
+function sshStatus(m, ui) {
+  const { title, body } = m.ssh.address ? sshText(m) : { title: '', body: '' }
+  // Not that it could not be stopped, once it has been.
+  const error = ui.ssh.stopping && !m.ssh.address ? '' : ui.ssh.error
+  const lines = error ? [error] : [title, body, m.ssh.problem?.command].filter(Boolean)
+  return h('div', { class: 'fm-sr', role: 'status', 'aria-live': 'polite', 'data-key': 'ssh-status' }, lines.map((line) => h('p', {}, line)))
+}
+
+/** Ends reading it over SSH, or trying to; the address is forgotten, so where nothing is tried now
+ *  (the machine is offline) it does not say "Cancel". And why it could not. */
+function sshStop(m, ui) {
+  const { busy, stopping, error } = ui.ssh
+  const failed = stopping && error
+  const label = { connected: 'view.ssh.disconnect', waiting: 'view.ssh.stop' }[m.ssh.state] ?? 'view.ssh.cancel'
+  return [
+    h('button', { type: 'button', class: 'fm-btn fm-ghost', 'data-action': 'ssh-disconnect', 'data-id': m.id, 'aria-disabled': busy ? 'true' : null, 'aria-describedby': failed ? SSH_ERROR_ID : null }, t(label)),
+    failed ? h('p', { class: 'fm-ssh-error', id: SSH_ERROR_ID }, error) : null
+  ]
+}
+
+/** A command to run, with a Copy button (the copy action finds it by the machine's id: its install
+ *  command, what shows its SSH key, or the update command of an out-of-date one). */
 function commandBox(m, ui, command) {
   const copied = (ui.copied.get(m.id) ?? 0) > Date.now()
   const failed = ui.copyFailed.has(m.id)
@@ -809,11 +1065,11 @@ function commandBox(m, ui, command) {
       'div',
       { class: 'fm-command' },
       // Short words stay whole when the command wraps (no break inside --environment); a word
-      // too long for a narrow panel may still break.
+      // too long for a narrow panel may still break, a path after a slash or an underscore first.
       h(
         'code',
         { 'data-command': m.id },
-        command.split(' ').map((word, i) => [i > 0 ? ' ' : null, word.length <= 18 ? h('span', { class: 'fm-word' }, word) : word])
+        command.split(' ').map((word, i) => [i > 0 ? ' ' : null, word.length <= 18 ? h('span', { class: 'fm-word' }, word) : word.split(/(?<=[/\\_])/).map((part) => [part, h('wbr')])])
       ),
       h(
         'button',
@@ -852,42 +1108,11 @@ function versionWarning(m, ui) {
   )
 }
 
-function installRow(m, ui) {
-  const open = ui.installOpen.has(m.id)
-  return h(
-    'div',
-    { class: open ? 'fm-install is-open' : 'fm-install', 'data-key': 'install' },
-    h(
-      'button',
-      {
-        type: 'button',
-        class: 'fm-install-toggle fm-ghost',
-        'data-action': 'install',
-        'data-id': m.id,
-        'aria-expanded': open ? 'true' : 'false',
-        'aria-controls': INSTALL_BODY_ID
-      },
-      iconDownload(),
-      h('span', { class: 'fm-install-text' }, installText(m.install.reason, m.install.mac)),
-      iconChevron()
-    ),
-    installBody(m, ui, open)
-  )
-}
-
 function factRow(f) {
   return h('div', { class: 'fm-fact' }, h('dt', {}, f.k), h('dd', {}, f.v, f.note ? h('span', { class: 'fm-fact-note' }, f.note) : null))
 }
 
-/** `id` keys the section ("System", "Last known") whatever the language its title is in. */
-function factsSection(id, title, facts) {
-  return h(
-    'section',
-    { class: 'fm-section', 'aria-label': title, 'data-key': `facts:${id}` },
-    h('h2', {}, title),
-    h('dl', { class: 'fm-facts' }, facts.map(factRow))
-  )
-}
+const factList = (facts) => h('dl', { class: 'fm-facts' }, facts.map(factRow))
 
 function chipLabel(m) {
   return m.platform === 'darwin' && /apple/i.test(m.chip ?? '') ? t('view.chip') : 'CPU'
@@ -896,7 +1121,7 @@ function chipLabel(m) {
 /** The CPU's and the GPU's temperature, in °C or, with the setting on, °F. A Windows machine's
  *  is its hottest ACPI thermal zone, which is often not the CPU's, so it says so. A GPU at rest
  *  whose sensors are off (Apple silicon) has its row, with a dash; a figure the machine does not
- *  report has none. */
+ *  report has none, nor does the GPU's where a GPU's own section has it. */
 function tempFacts(m, fahrenheit) {
   const temp = m.temp
   if (!temp) return []
@@ -908,7 +1133,8 @@ function tempFacts(m, fahrenheit) {
         : { k: t('view.temp.cpu'), v: temperature(temp.cpuC, fahrenheit) }
     )
   }
-  if (temp.gpuC !== null || temp.gpuOff) facts.push({ k: t('view.temp.gpu'), v: temperature(temp.gpuC, fahrenheit), note: temp.gpuOff ? t('view.temp.idle') : '' })
+  const inSection = m.gpu?.devices.some((gpu) => gpu.tempC !== null || gpu.off)
+  if (!inSection && (temp.gpuC !== null || temp.gpuOff)) facts.push({ k: t('view.temp.gpu'), v: temperature(temp.gpuC, fahrenheit), note: temp.gpuOff ? t('view.temp.idle') : '' })
   return facts
 }
 
@@ -942,6 +1168,20 @@ function systemFacts(m, fahrenheit) {
     })
   }
   return facts
+}
+
+/** What the machine is. Folded, how long it has been up, or that its Orca is out of date. */
+function systemSection(m, ui, fahrenheit) {
+  const facts = systemFacts(m, fahrenheit)
+  if (m.ssh?.state === 'connected') facts.push({ k: t('view.fact.connection'), v: [t('view.fact.overSsh', { address: m.ssh.address }), sshStop(m, ui)] })
+  if (facts.length === 0) return null
+  const { orcaVersion: orca, uptimeSec } = m
+  const figure = orca?.outdated
+    ? h('span', { class: 'fm-version-old' }, t('view.orcaOutdatedTitle', orca))
+    : uptimeSec !== null
+      ? [h('span', { class: 'fm-sub' }, t('view.fact.uptime')), foldFigure(duration(uptimeSec))]
+      : null
+  return section(ui, { id: 'system', title: t('view.system'), figure }, () => factList(facts))
 }
 
 function offlineSection(m, ui, now) {
@@ -985,52 +1225,77 @@ function lastKnownFacts(m) {
   return facts
 }
 
-/** The Activity tab: the tiles, then the Processes card. */
-function activitySections(m, act, ui, now, list) {
-  const sections = [tilesSection(act.tiles)]
-  if (act.processes) {
-    sections.push(
-      processesSection(act.processes, {
-        ...list,
-        open: ui.openKey,
-        machineName: m.name,
-        announce: ui.announce,
-        since: (tagName, props, template, at) => since(tagName, props, template, at, now)
-      })
-    )
-  }
-  return sections.filter(Boolean)
+/** The Activity tab's sections. */
+function activitySections(m, { tiles, processes }, ui, now, list) {
+  const parts = [
+    tiles.network ? networkPart(tiles.network) : null,
+    tiles.disk ? diskPart(tiles.disk) : null,
+    tiles.battery ? batteryPart(tiles.battery) : null,
+    processes
+      ? processesPart(processes, {
+          ...list,
+          open: ui.openKey,
+          machineName: m.name,
+          announce: ui.announce,
+          since: (tagName, props, template, at) => since(tagName, props, template, at, now)
+        })
+      : null
+  ]
+  return parts.filter(Boolean).map((part) => section(ui, part, part.body))
 }
 
-function detail(m, ui, now, act, list, fahrenheit) {
-  const sections = []
+/**
+ * A machine's page. The same order on every machine: what is wrong, then the sections, in the
+ * person's order (reorder.mjs) or their usual one: CPU, memory and disk, then what the machine is,
+ * then the lists that grow with it (GPUs, workspaces).
+ */
+function detail(m, ui, now, act, list, fleet) {
   const tab = act?.tabs ? ui.tab : 'overview'
-  // Out of date here: said first on either tab, with the command that updates it.
-  const warning = m.online ? versionWarning(m, ui) : null
-  if (tab === 'activity') {
-    if (warning) sections.push(warning)
-    sections.push(...activitySections(m, act, ui, now, list))
-    // Why part of this tab is missing (a Windows machine whose PowerShell cannot run the reader).
-    if (act?.notice) sections.push(h('p', { class: 'fm-notice', 'data-key': 'activity-notice' }, act.notice))
-  } else if (m.status === 'connecting') {
-    sections.push(h('section', { class: 'fm-section fm-skel', 'aria-label': t('view.connectingLabel'), 'data-key': 'waiting' }, skeletonMetrics()))
+  const lost = m.lost ? lostSection(m, now) : null
+  const access = accessRow(m, ui)
+  const outdated = versionWarning(m, ui)
+  // Why part of the Activity tab is missing (a Windows machine whose PowerShell cannot run the reader).
+  const notice = act?.notice ? h('p', { class: 'fm-notice', 'data-key': 'activity-notice' }, act.notice) : null
+  const order = sectionOrder(ui, m, tab)
+  const place = (node) => order.indexOf(cardId(node))
+  const inPlace = (nodes) => nodes.filter(Boolean).sort((a, b) => place(a) - place(b))
+  let sections
+  if (tab === 'activity') sections = [access, outdated, ...inPlace(activitySections(m, act, ui, now, list)), notice]
+  else if (m.status === 'connecting') {
+    sections = [h('section', { class: 'fm-section fm-skel', 'aria-label': t('view.connectingLabel'), 'data-key': 'waiting' }, skeletonMetrics())]
   } else if (!m.online) {
-    if (m.lost) sections.push(lostSection(m, now))
-    sections.push(offlineSection(m, ui, now))
     const facts = lastKnownFacts(m)
-    if (facts.length > 0) sections.push(factsSection('Last known', t('view.lastKnown'), facts))
+    const known = t('view.lastKnown')
+    sections = [
+      access,
+      lost,
+      offlineSection(m, ui, now),
+      facts.length > 0 ? h('section', { class: 'fm-section', 'aria-label': known, 'data-key': 'last-known' }, h('h2', {}, known), factList(facts)) : null
+    ]
   } else {
-    if (m.lost) sections.push(lostSection(m, now))
-    if (warning) sections.push(warning)
-    sections.push(cpuSection(m, now), memorySection(m, now, act?.suggest ?? null))
-    if (m.workspaces.length > 0) sections.push(workspacesSection(m))
-    if (m.install) sections.push(installRow(m, ui))
-    const facts = systemFacts(m, fahrenheit)
-    if (facts.length > 0) sections.push(factsSection('System', t('view.system'), facts))
-    if (act?.notice) sections.push(h('p', { class: 'fm-notice', 'data-key': 'activity-notice' }, act.notice))
+    sections = [
+      access,
+      lost,
+      outdated,
+      ...inPlace([
+        cpuSection(m, ui, now),
+        memorySection(m, ui, now, act?.suggest ?? null),
+        fleet.diskSpace ? diskSection(m, ui) : null,
+        systemSection(m, ui, fleet.fahrenheit),
+        ...gpuSections(m, ui, now, fleet.fahrenheit),
+        m.workspaces.length > 0 ? workspacesSection(m, ui) : null
+      ]),
+      notice
+    ]
   }
   const panel = act?.tabs ? { role: 'tabpanel', id: TAB_PANEL_ID, 'aria-labelledby': TAB_IDS[tab] } : {}
-  return [detailHeader(m, now, act, tab), h('div', { class: 'fm-sections', 'data-key': `sections:${m.id}`, ...panel }, sections)]
+  const layout = tab === 'activity' ? 'fm-sections fm-sections--rows' : 'fm-sections'
+  return [
+    detailHeader(m, now, act, tab),
+    reasonsLine(m),
+    h('div', { class: layout, 'data-key': `sections:${m.id}`, ...panel }, sections, m.ssh ? sshStatus(m, ui) : null),
+    orderStatus(ui)
+  ].filter(Boolean)
 }
 
 // --- mounting ----------------------------------------------------------------------------------
@@ -1062,7 +1327,8 @@ export function mountFleetView(
     frame = typeof globalThis.requestAnimationFrame === 'function' ? (fn) => globalThis.requestAnimationFrame(fn) : null,
     clock = () => (typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : Date.now()),
     reducedMotion = () => typeof globalThis.matchMedia !== 'function' || globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches,
-    order: orderStore = createOrderStore()
+    orders: orderStores = createOrderStores(),
+    folds: foldStore = createFoldStore()
   } = {}
 ) {
   const doc = root.ownerDocument
@@ -1082,10 +1348,14 @@ export function mountFleetView(
     star: 'idle',
     nav: { view: 'overview', id: null },
     pairOpen: false,
-    installOpen: new Set(),
+    /** The machines whose row for full readings is open. */
+    accessOpen: new Set(),
     copied: new Map(),
     copyFailed: new Set(),
     retrying: new Set(),
+    /** The SSH address being typed (null until it is), whether the worker is keeping one or
+     *  (`stopping`) forgetting it, and why it could not. */
+    ssh: noSsh(),
     overviewScroll: 0,
     // A machine's detail: its tab and its Processes card. All of it is forgotten when the machine
     // is left, so every machine opens on Overview with the list sorted by CPU.
@@ -1106,14 +1376,17 @@ export function mountFleetView(
     lists: new Map(),
     /** The process list being watched: { id, stop }, or null. */
     watch: null,
-    /** The overview's order as kept, by machine id; empty until a card is first moved. */
-    order: orderStore.load() ?? [],
-    /** A card being dragged: { id, from, order }, the order when it lifted and as it stands. */
+    /** The orders as kept, each empty until something in it is first moved: of the overview's cards
+     *  by machine id, and of the sections on a machine's two tabs, for every machine. */
+    orders: Object.fromEntries(Object.entries(orderStores).map(([list, store]) => [list, store.load() ?? []])),
+    /** The folded sections of a machine's page, on every machine: "cpu", "gpu:2", "network", … */
+    folded: foldStore.load() ?? [],
+    /** A card or a section being dragged: { id, from, order }, the order when it lifted and as it stands. */
     drag: null,
-    /** Where the last moved card went, said once. */
+    /** Where the last one moved went, said once. */
     orderSpoken: ''
   }
-  /** Drags the overview's cards; made before the first draw, which it follows. */
+  /** Drags the cards and the sections; made before the first draw, which it follows. */
   let cardDrag = null
   let announceToken = 0
   let view = binding.current()
@@ -1140,7 +1413,7 @@ export function mountFleetView(
   }
 
   function resetActivity() {
-    Object.assign(ui, { tab: 'overview', sort: 'cpu', sortShown: 'cpu', query: '', showAll: false, openKey: null, rowFocus: null, held: null, matches: 0, announce: '' })
+    Object.assign(ui, { tab: 'overview', sort: 'cpu', sortShown: 'cpu', query: '', showAll: false, openKey: null, rowFocus: null, held: null, matches: 0, announce: '', ssh: noSsh() })
     ui.lists = new Map()
     announceToken += 1
   }
@@ -1169,10 +1442,11 @@ export function mountFleetView(
 
   let drawing = false
   let redraw = false
-  function draw() {
+  /** `moving`: the draw moves a card or a section, so they slide there. */
+  function draw({ moving = false } = {}) {
     drawing = true
     try {
-      drawOnce()
+      drawOnce(moving)
     } finally {
       drawing = false
     }
@@ -1182,7 +1456,7 @@ export function mountFleetView(
     }
   }
 
-  function drawOnce() {
+  function drawOnce(moving) {
     const workerAt = workerNow()
     fleet = toFleet(view, workerAt)
     if (ui.nav.view === 'detail' && fleet.state === 'live' && !fleet.machines.some((m) => m.id === ui.nav.id)) {
@@ -1203,12 +1477,19 @@ export function mountFleetView(
     const next = machine ? `detail:${machine.id}:${act?.tabs ? ui.tab : 'overview'}` : 'overview'
     const same = next === screen
     screen = next
-    if (same) motion.measure(root)
+    if (same) motion.measure(root, { moving })
     root.dataset.screen = machine ? 'detail' : 'overview'
-    morphChildren(root, machine ? detail(machine, ui, workerAt, act, list, fleet.fahrenheit) : overview(fleet, ui, workerAt))
+    const place = same ? doc.activeElement?.closest?.('.fm-access, .fm-section') : null
+    morphChildren(root, machine ? detail(machine, ui, workerAt, act, list, fleet) : overview(fleet, ui, workerAt))
+    if (place && doc.activeElement === doc.body && doc.hasFocus()) {
+      // The button that was pressed is gone. Focus stays in its row or section, or goes to the first
+      // thing on the page where that went too: never to a button that undoes what was pressed.
+      const near = place.isConnected ? (place.querySelector('[data-action="fold"]') ?? place) : root.querySelector('[data-action="retry"], [role="tab"][aria-selected="true"], [data-action="fold"]')
+      near?.focus()
+    }
     charts.sync(root)
     motion.settle(root, { moved: same })
-    syncFields()
+    syncFields(machine)
     watch(machine, act)
     cardDrag?.sync()
   }
@@ -1247,8 +1528,11 @@ export function mountFleetView(
     }
   }
 
-  /** Morphing sets attributes only: the search text and the sort are properties of their fields. */
-  function syncFields() {
+  /** Morphing sets attributes only: what a field holds is a property of it. */
+  function syncFields(machine) {
+    const address = root.querySelector('[data-input="ssh"]')
+    const text = ui.ssh.text ?? machine?.ssh?.address ?? machine?.ssh?.suggested ?? ''
+    if (address && address.value !== text) address.value = text
     const input = root.querySelector('[data-input="search"]')
     if (input && input.value !== ui.query) input.value = ui.query
     const select = root.querySelector('[data-input="sort"]')
@@ -1283,11 +1567,16 @@ export function mountFleetView(
     if (node instanceof HTMLElement) node.focus({ preventScroll: true })
   }
 
+  /** Before a change of screen or tab: a drag is called off, and the last move is no longer said. */
+  function endMoving() {
+    cardDrag?.cancel()
+    ui.orderSpoken = ''
+  }
+
   /** `moveFocus` is for a person's click or key: focus follows to the new screen's control, and the
    *  screens slide. A call from code (the preview) changes at once. */
   function open(id, moveFocus = true) {
-    cardDrag?.cancel()
-    ui.orderSpoken = ''
+    endMoving()
     ui.overviewScroll = window.scrollY
     ui.nav = { view: 'detail', id }
     resetActivity()
@@ -1304,6 +1593,7 @@ export function mountFleetView(
 
   function back(moveFocus = true) {
     const id = ui.nav.id
+    endMoving()
     ui.nav = { view: 'overview', id: null }
     resetActivity()
     const scroll = ui.overviewScroll
@@ -1328,6 +1618,7 @@ export function mountFleetView(
       return
     }
     const direction = TAB_ORDER.indexOf(tab) > TAB_ORDER.indexOf(ui.tab) ? 'forward' : 'back'
+    endMoving()
     ui.tab = tab
     ui.openKey = null
     ui.rowFocus = null
@@ -1354,8 +1645,9 @@ export function mountFleetView(
 
   function copy(id) {
     const m = fleet.machines.find((x) => x.id === id)
-    // A basic machine's install command, or an out-of-date one's update command: never both.
-    const command = m?.install?.command ?? (m?.fleetMonitor?.outdated ? m.fleetMonitor.update : null)
+    // A basic machine's install command, what shows its SSH key, or an out-of-date one's update
+    // command: never two of them.
+    const command = m?.install?.command ?? m?.ssh?.problem?.command ?? (m?.fleetMonitor?.outdated ? m.fleetMonitor.update : null)
     if (!command) return
     if (copyText(command)) {
       ui.copyFailed.delete(id)
@@ -1382,43 +1674,61 @@ export function mountFleetView(
     )
   }
 
-  /** The overview's ids as they stand. */
-  const shownIds = () => inOrder(fleet.machines, ui.order).map((m) => m.id)
-
-  /** "Build Box, place 2 of 5". */
-  function placeSpoken(id, ids) {
-    const name = fleet.machines.find((m) => m.id === id)?.name ?? t('view.machine')
-    return t('view.place', { name, place: ids.indexOf(id) + 1, total: ids.length })
+  /** "Connect" at an address, for "Trust and connect" with the key that was shown; or "Disconnect"
+   *  (null): the row is drawn anew once the worker has it. */
+  function readOverSsh(id, address, trust) {
+    const stopping = address === null
+    const mine = (ui.ssh = { ...ui.ssh, busy: true, stopping, error: '' })
+    draw()
+    void (address === '' ? Promise.resolve(false) : binding.ssh(id, address ?? '', trust)).then(async (kept) => {
+      if (kept) await binding.refresh()
+      if (ui.ssh !== mine) return
+      ui.ssh = kept ? noSsh() : { ...mine, busy: false, error: t(stopping ? 'view.ssh.notStopped' : kept === null ? 'view.ssh.notKept' : 'view.ssh.invalid') }
+      draw()
+      if (!kept && !stopping) focusSoon('[data-input="ssh"], [data-action="ssh-trust"]')
+    })
   }
 
-  /** Keeps `ids` as the overview's order, said for screen readers as it now stands (a machine may
-   *  have come or gone while a card was dragged). */
+  // What takes the focus is scrolled clear of the header, which stays at the top (style.css), however
+  // tall that is now.
+  const headerWatch = typeof globalThis.ResizeObserver !== 'function' ? null : new globalThis.ResizeObserver(() => doc.documentElement.style.setProperty('--fm-top', `${root.querySelector('.fm-top')?.offsetHeight ?? 0}px`))
+  headerWatch?.observe(root)
+
+  /** The ids on screen, in their order. */
+  const shownIds = () => cardsIn(root).map(cardId)
+
+  /** Keeps `ids` as the order of what is on screen (the machines' cards, or a tab's sections), `id`
+   *  the one that moved; said for screen readers: "Build Box, place 2 of 5". */
   function keepOrder(id, ids) {
-    ui.order = mergeOrder(ids, ui.order)
-    orderStore.save(ui.order)
-    ui.orderSpoken = placeSpoken(id, shownIds())
+    const machine = fleet.machines.find((m) => m.id === ui.nav.id)
+    const list = machine ? ui.tab : 'machines'
+    ui.orders[list] = machine ? sectionOrder(ui, machine, list, { id, order: ids }) : mergeOrder(ids, ui.orders.machines)
+    orderStores[list].save(ui.orders[list])
+    const name = cardsIn(root).find((c) => cardId(c) === id)?.querySelector('.fm-name, .fm-fold-title')?.textContent
+    ui.orderSpoken = t('view.place', { name, place: ids.indexOf(id) + 1, total: ids.length })
   }
 
   /** A draw that moves cards, with the page held where it was: Chromium scrolls it when a focused
    *  card is moved (the CSS turns its scroll anchoring off in the grid too). */
   function drawInPlace() {
     const y = window.scrollY
-    draw()
+    draw({ moving: true })
     if (window.scrollY !== y) window.scrollTo(0, y)
   }
 
-  /** Alt and an arrow key: the focused card one place earlier (up, left) or later (down, right). */
-  function moveCard(id, by) {
+  /** Alt and an arrow key on `grip` (a card, or a section's heading): one place earlier (up, left)
+   *  or later (down, right). */
+  function moveCard(grip, by) {
+    const card = grip.closest('[data-move]')
+    const id = cardId(card)
     const ids = shownIds()
-    const at = ids.indexOf(id)
-    const to = Math.max(0, Math.min(ids.length - 1, at + by))
-    if (at < 0 || to === at) return
+    const to = ids.indexOf(id) + by
+    if (to < 0 || to >= ids.length) return
     keepOrder(id, moved(ids, id, to))
     drawInPlace()
     // Moving a node can drop the focus held in it: it stays on the card, which stays in view.
-    const selector = `[data-action="open"][data-id="${CSS.escape(id)}"]`
-    focusSoon(selector)
-    revealCard(root, root.querySelector(selector))
+    grip.focus({ preventScroll: true })
+    revealCard(root, card)
   }
 
   cardDrag = createCardDrag({
@@ -1427,7 +1737,7 @@ export function mountFleetView(
     later,
     frame,
     motion: () => motionOn() && !hidden(),
-    canDrag: () => ui.nav.view === 'overview' && fleet.state === 'live' && fleet.machines.length > 1,
+    canDrag: () => fleet.state === 'live' && shownIds().length > 1,
     begin(id) {
       const ids = shownIds()
       ui.drag = { id, from: ids, order: ids }
@@ -1441,18 +1751,26 @@ export function mountFleetView(
     end(commit) {
       const drag = ui.drag
       ui.drag = null
-      // Kept only when it changed: a card put back where it was leaves the order as it was.
-      if (commit && drag && drag.order.join('\n') !== drag.from.join('\n')) keepOrder(drag.id, drag.order)
+      // Kept only when it changed: a card put back where it was leaves the order as it was. As the
+      // cards now stand: one may have come or gone meanwhile.
+      if (commit && drag && drag.order.join('\n') !== drag.from.join('\n')) keepOrder(drag.id, shownIds())
       // Called off from inside a draw (its card is gone): drawn again once that one is done.
       if (drawing) redraw = true
       else drawInPlace()
     }
   })
 
-  // Another Fleet Monitor panel (another window) moved a card.
-  const stopOrderWatch =
-    orderStore.onChange?.(() => {
-      ui.order = orderStore.load() ?? []
+  // Another Fleet Monitor panel (another window) moved a card or a section, or folded one.
+  const stopOrderWatches = Object.entries(orderStores).map(
+    ([list, store]) =>
+      store.onChange?.(() => {
+        ui.orders[list] = store.load() ?? []
+        if (!ui.drag) draw()
+      }) ?? (() => {})
+  )
+  const stopFoldWatch =
+    foldStore.onChange?.(() => {
+      ui.folded = foldStore.load() ?? []
       if (!ui.drag) draw()
     }) ?? (() => {})
 
@@ -1493,9 +1811,13 @@ export function mountFleetView(
         ui.pairOpen = !ui.pairOpen
         draw()
         break
-      case 'install':
-        if (ui.installOpen.has(id)) ui.installOpen.delete(id)
-        else ui.installOpen.add(id)
+      case 'fold':
+        ui.folded = ui.folded.includes(id) ? ui.folded.filter((x) => x !== id) : [...ui.folded, id]
+        foldStore.save(ui.folded)
+        draw()
+        break
+      case 'access':
+        if (!ui.accessOpen.delete(id)) ui.accessOpen.add(id)
         draw()
         break
       case 'copy':
@@ -1503,6 +1825,17 @@ export function mountFleetView(
         break
       case 'retry':
         retry(id)
+        break
+      case 'ssh-connect':
+        readOverSsh(id, String(root.querySelector('[data-input="ssh"]')?.value ?? '').trim())
+        break
+      case 'ssh-trust': {
+        const { address, problem } = fleet.machines.find((m) => m.id === id)?.ssh ?? {}
+        if (problem?.key) readOverSsh(id, address, problem.key)
+        break
+      }
+      case 'ssh-disconnect':
+        readOverSsh(id, null)
         break
       case 'reload':
         void binding.refresh()
@@ -1542,6 +1875,7 @@ export function mountFleetView(
   // Search as typed; the live region says how many match once typing stops.
   root.addEventListener('input', (event) => {
     const target = event.target instanceof Element ? event.target : null
+    if (target?.getAttribute('data-input') === 'ssh') ui.ssh.text = String(target.value ?? '')
     if (target?.getAttribute('data-input') !== 'search') return
     ui.query = String(target.value ?? '')
     draw()
@@ -1599,13 +1933,14 @@ export function mountFleetView(
   /** Esc, innermost first: clear the search, else close the open row, else go back. */
   function onEscape(event) {
     if (ui.nav.view === 'detail') {
-      if (ui.tab === 'activity' && ui.query) {
+      const listOpen = ui.tab === 'activity' && !ui.folded.includes('processes')
+      if (listOpen && ui.query) {
         event.preventDefault?.()
         const active = doc.activeElement
         clearSearch(active instanceof Element && active.getAttribute('data-input') === 'search')
         return
       }
-      if (ui.tab === 'activity' && ui.openKey !== null) {
+      if (listOpen && ui.openKey !== null) {
         const key = ui.openKey
         ui.openKey = null
         draw()
@@ -1630,17 +1965,14 @@ export function mountFleetView(
       onEscape(event)
       return
     }
-    if (ui.nav.view === 'overview') {
-      const by = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[event.key]
-      const card = event.target instanceof Element && root.contains(event.target) ? event.target.closest('.fm-grid [data-action="open"][data-id]') : null
-      if (by && card && event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && !cardDrag.dragging()) {
-        event.preventDefault?.()
-        moveCard(card.getAttribute('data-id'), by)
-      }
+    const target = event.target instanceof Element && root.contains(event.target) ? event.target : null
+    const by = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[event.key]
+    if (by && target?.closest('[data-grip]') && event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && !cardDrag.dragging()) {
+      event.preventDefault?.()
+      moveCard(target, by)
       return
     }
     if (ui.nav.view !== 'detail') return
-    const target = event.target instanceof Element && root.contains(event.target) ? event.target : null
     if (event.key === '/' && ui.tab === 'activity' && !isField(doc.activeElement) && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const field = root.querySelector('[data-input="search"]')
       if (field instanceof HTMLElement) {
@@ -1649,7 +1981,8 @@ export function mountFleetView(
       }
       return
     }
-    if (target?.getAttribute('role') === 'tab') onTabKey(target, event)
+    if (event.key === 'Enter' && target?.getAttribute('data-input') === 'ssh') root.querySelector('[data-action="ssh-connect"]')?.click()
+    else if (target?.getAttribute('role') === 'tab') onTabKey(target, event)
     else if (target?.matches('.fm-proc-row')) onRowKey(target, event)
   })
 
@@ -1680,10 +2013,12 @@ export function mountFleetView(
     showTab: (tab) => selectTab(tab, false, false),
     dispose() {
       stop(ticker)
+      headerWatch?.disconnect()
       ui.watch?.stop()
       ui.watch = null
       cardDrag.dispose()
-      stopOrderWatch()
+      for (const stopWatch of stopOrderWatches) stopWatch()
+      stopFoldWatch()
       unsubscribe()
     }
   }

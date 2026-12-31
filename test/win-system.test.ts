@@ -2,10 +2,10 @@
 // from a fake PowerShell host.
 import { assert, describe, test } from 'orca/testing'
 import type { ExecFile } from '../src/mac-memory.ts'
-import { isInterfaceName, SYSTEM_CADENCE, SYSTEM_MAX_AGE } from '../src/mac-system.ts'
+import { gpuDevice, isInterfaceName, SYSTEM_CADENCE, SYSTEM_MAX_AGE } from '../src/mac-system.ts'
 import type { SystemReader } from '../src/sampler.ts'
-import { NVIDIA_SMI_ARGS } from '../src/linux-system.ts'
-import { interfaceLabel, NVIDIA_RETRY_MS, NVIDIA_TRIES, nvidiaSmiEnv, nvidiaSmiPaths, parseBatteryAnswer, parseDiskAnswer, parseGpuAnswer, parseMemAnswer, parseNetAnswer, parseTempAnswer, systemDriveRoot, WindowsSystemReader } from '../src/win-system.ts'
+import { NVIDIA_SMI_GPU_ARGS } from '../src/linux-system.ts'
+import { interfaceLabel, NVIDIA_RETRY_MS, NVIDIA_TRIES, nvidiaSmiEnv, nvidiaSmiPaths, parseBatteryAnswer, parseDiskAnswer, parseGpuAnswer, parseMemAnswer, parseNetAnswer, parseTempAnswer, systemDriveRoot, WindowsSystemReader, withNvidia } from '../src/win-system.ts'
 
 describe('answers', () => {
   test('net: the adapter and its two counters, or nothing', () => {
@@ -52,15 +52,53 @@ describe('answers', () => {
     assert.equal(parseDiskAnswer({ r: 2_000, w: -5 }), null)
     assert.equal(parseDiskAnswer({ r: 2 ** 60, w: 1 }), null)
     assert.equal(parseDiskAnswer(null), null)
-    assert.equal(parseGpuAnswer({ p: 37.4 }), 37)
-    assert.equal(parseGpuAnswer({ p: 0 }), 0)
-    assert.equal(parseGpuAnswer({ p: 100 }), 100)
+    assert.deepEqual(parseGpuAnswer({ p: 37.4 }), { percent: 37 }, 'as a computer whose registry cannot be read answers')
+    assert.deepEqual(parseGpuAnswer({ p: 0 }), { percent: 0 })
+    assert.deepEqual(parseGpuAnswer({ p: 100, u: 'x', m: null, c: [null, 7, {}] }), { percent: 100 })
     assert.equal(parseGpuAnswer({ p: 250 }), null)
     assert.equal(parseGpuAnswer({ p: -1 }), null)
     assert.equal(parseGpuAnswer({ p: '12' }), null)
     assert.equal(parseGpuAnswer({ p: Number.NaN }), null)
     assert.equal(parseGpuAnswer(null), null, 'no GPU counters, or the first request')
     assert.equal(parseGpuAnswer(12), null)
+  })
+
+  const RTX = 'NVIDIA GeForce RTX 4090'
+  const gb = 2 ** 30
+
+  test('gpu: each adapter that both the counters and the registry have, by its LUID', () => {
+    const answer = {
+      p: 64.2,
+      u: { '0x00000000_0x0000CB4A': 64.2, '0x00000000_0x00012F01': 0.4 },
+      m: { '0x00000000_0x0000cb4a': 9.5 * gb, '0x00000000_0x00012F01': 0, '0x00000001_0x0000000A': 2 * gb, '0x00000000_0x0000CC11': 0, '0x00000000_0x0000DEAD': gb },
+      c: [
+        { l: 'cb4a', n: RTX, v: 0x10de, t: 24 * gb },
+        { l: '9f2c', n: RTX, v: 0x10de, t: 24 * gb },
+        { l: '12f01', n: 'AMD Radeon(TM) Graphics', v: 0x1002, t: gb / 2 },
+        { l: '10000000a', n: 'AMD Radeon RX 7900 XTX', v: 0x1002, t: 24 * gb },
+        { l: 'cc11', n: 'Microsoft Basic Render Driver', v: 0x1414, t: 0 }
+      ]
+    }
+    assert.deepEqual(parseGpuAnswer(answer), {
+      percent: 64,
+      devices: [
+        gpuDevice('0xcb4a', { name: RTX, percent: 64, memUsedBytes: 9.5 * gb, memTotalBytes: 24 * gb }),
+        gpuDevice('0x12f01', { name: 'AMD Radeon(TM) Graphics', percent: 0 }),
+        gpuDevice('0x10000000a', { name: 'AMD Radeon RX 7900 XTX', percent: 0, memUsedBytes: 2 * gb, memTotalBytes: 24 * gb })
+      ]
+    }, "an earlier start's entry, the software adapter and one the registry lacks are no GPUs; one nothing uses is at 0")
+  })
+
+  test("gpu: nvidia-smi's heat and power join by a name only one GPU has on each side", () => {
+    const seen = (id: string, name: string | null) => gpuDevice(id, { name, percent: 5 })
+    const smi = (id: string, name: string, tempC: number) => gpuDevice(id, { name, percent: 9, tempC, powerW: tempC / 2, powerLimitW: 450, memUsedBytes: 1 })
+    const joined = (devices: ReturnType<typeof seen>[], nvidia: ReturnType<typeof smi>[]) => withNvidia(devices, nvidia).map((d) => [d.percent, d.tempC, d.powerW, d.powerLimitW, d.memUsedBytes])
+    const none = [5, null, null, null, null]
+    assert.deepEqual(joined([seen('0x1', RTX), seen('0x2', 'Intel(R) UHD Graphics 770')], [smi('0000:01:00.0', RTX, 60)]), [[5, 60, 30, 450, null], none], "only those: the rest are Windows' own")
+    assert.deepEqual(joined([seen('0x1', RTX)], [smi('0000:01:00.0', 'GeForce RTX 4090', 60)]), [[5, 60, 30, 450, null]], "an older driver's spelling")
+    assert.deepEqual(joined([seen('0x1', RTX), seen('0x2', RTX)], [smi('0000:01:00.0', RTX, 60), smi('0000:02:00.0', RTX, 70)]), [none, none], 'two of a name: neither')
+    assert.deepEqual(joined([seen('0x1', RTX)], [smi('0000:01:00.0', RTX, 60), smi('0000:02:00.0', RTX, 70)]), [none])
+    assert.deepEqual(joined([seen('0x1', null)], [smi('0000:01:00.0', RTX, 60)]), [none])
   })
 
   test('mem: Task Manager\'s memory figures; a figure out of shape is left out', () => {
@@ -316,6 +354,9 @@ describe('WindowsSystemReader', () => {
     assert.equal(win.reader.snapshot()!.temp, undefined, 'too old: gone')
   })
 
+  /** nvidia-smi's lines for GPUs of which only the heat matters. */
+  const smi = (...temps: number[]) => temps.map((temp, i) => `00000000:0${i + 1}:00.0, 31, 1024, 24564, ${temp}, 58.20, 450.00, NVIDIA GeForce RTX 4090\r\n`).join('')
+
   /** A desktop (no battery) whose nvidia-smi answers `answers` in turn, the last one ever after;
    *  null is a run that fails, 'missing' one that cannot start. */
   function nvidiaDesktop(answers: (string | null | 'missing')[], options: { battery?: unknown } = {}) {
@@ -336,26 +377,38 @@ describe('WindowsSystemReader', () => {
   }
 
   test("nvidia-smi on a computer with no battery: the hottest NVIDIA GPU, by its full path, with the zone's row as it was", async () => {
-    const win = nvidiaDesktop(['31, 52\r\n8, 47\r\n'])
+    const win = nvidiaDesktop([smi(52, 47)])
     win.state.temp = { z: 301 }
     await refreshAt(win, 0)
     assert.equal(win.runs.length, 0, 'not before the battery has been read')
     await refreshAt(win, 5_000)
     assert.deepEqual(win.reader.snapshot()!.temp, { cpuC: 28, gpuC: 52, cpuZone: true, ageMs: 5_000 })
     assert.equal(win.runs[0]!.file, 'C:\\Windows\\System32\\nvidia-smi.exe')
-    assert.deepEqual(win.runs[0]!.args, NVIDIA_SMI_ARGS)
+    assert.deepEqual(win.runs[0]!.args, NVIDIA_SMI_GPU_ARGS)
     assert.equal(win.calls.filter((c) => c.includes('nvidia')).length, 0, 'never through PowerShell')
     await refreshAt(win, 10_000)
     assert.equal(win.runs.length, 1, 'on its cadence')
-    const zoneless = nvidiaDesktop(['40, 61\n'])
+    const zoneless = nvidiaDesktop([smi(61)])
     await refreshAt(zoneless, 0)
     await refreshAt(zoneless, 5_000)
     assert.deepEqual(zoneless.reader.snapshot()!.temp, { cpuC: null, gpuC: 61 }, 'no thermal zone: the GPU alone')
   })
 
+  test('the GPU has its heat and power from nvidia-smi while that is young enough', async () => {
+    const win = nvidiaDesktop([smi(52), null])
+    win.state.gpu = { p: 31, u: { '0x00000000_0x0000CB4A': 31 }, m: { '0x00000000_0x0000CB4A': 2 ** 30 }, c: [{ l: 'cb4a', n: 'NVIDIA GeForce RTX 4090', v: 0x10de, t: 24 * 2 ** 30 }] }
+    await refreshAt(win, 0)
+    assert.equal(win.reader.snapshot()!.gpu!.devices![0]!.tempC, null, 'not asked yet')
+    await refreshAt(win, 5_000)
+    const card = gpuDevice('0xcb4a', { name: 'NVIDIA GeForce RTX 4090', percent: 31, memUsedBytes: 2 ** 30, memTotalBytes: 24 * 2 ** 30, tempC: 52, powerW: 58.2, powerLimitW: 450 })
+    assert.deepEqual(win.reader.snapshot()!.gpu, { percent: 31, devices: [card], ageMs: 5_000 })
+    for (let i = 1; i <= 3; i++) await refreshAt(win, 5_000 + i * SYSTEM_CADENCE.tempMs)
+    assert.deepEqual(win.reader.snapshot()!.gpu!.devices, [{ ...card, tempC: null, powerW: null, powerLimitW: null }])
+  })
+
   test("nvidia-smi gets a ProgramFiles when the worker has none, as Orca's does; one there is kept", async () => {
     // Orca starts a worker with only a few variables, and NVML does not start without one of these.
-    const win = nvidiaDesktop(['31, 52\n'])
+    const win = nvidiaDesktop([smi(52)])
     await win.reader.refresh()
     win.state.t = 5_000
     await win.reader.refresh()
@@ -371,7 +424,7 @@ describe('WindowsSystemReader', () => {
 
   test('nvidia-smi is never run on a laptop, nor where the battery is not known', async () => {
     for (const battery of [{ line: 1, flag: 8, pct: 70, secs: -1 }, { line: 255, flag: 255, pct: 100, secs: -1 }, null]) {
-      const win = nvidiaDesktop(['40, 61\n'], { battery })
+      const win = nvidiaDesktop([smi(61)], { battery })
       for (let i = 0; i < 4; i++) await refreshAt(win, i * SYSTEM_CADENCE.batteryMs)
       assert.equal(win.runs.length, 0, JSON.stringify(battery))
     }
@@ -379,7 +432,7 @@ describe('WindowsSystemReader', () => {
 
   test('nvidia-smi: the Program Files copy where System32 has none; with neither, never again', async () => {
     assert.deepEqual(nvidiaSmiPaths({ SystemRoot: 'D:\\Win', ProgramW6432: 'E:\\Programs' }), ['D:\\Win\\System32\\nvidia-smi.exe', 'E:\\Programs\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe'])
-    const old = nvidiaDesktop(['missing', '20, 45\n'])
+    const old = nvidiaDesktop(['missing', smi(45)])
     await refreshAt(old, 0)
     await refreshAt(old, 5_000)
     assert.deepEqual(old.runs.map((r) => r.file), ['C:\\Windows\\System32\\nvidia-smi.exe', 'C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe'])
@@ -390,7 +443,7 @@ describe('WindowsSystemReader', () => {
   })
 
   test('nvidia-smi that fails carries the last figure, and is asked less often after a few in a row', async () => {
-    const win = nvidiaDesktop(['30, 55\n', null, null, null, null, '30, 58\n'])
+    const win = nvidiaDesktop([smi(55), null, null, null, null, smi(58)])
     await refreshAt(win, 0)
     await refreshAt(win, 5_000)
     await refreshAt(win, 5_000 + SYSTEM_CADENCE.tempMs)
