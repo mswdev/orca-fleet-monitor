@@ -174,11 +174,12 @@ describe("a Mac's free space", () => {
       // Its own figures alone, as where its disks could not be listed; and as another machine has them.
       return [disk, { ...disk!, volumes: [] }, sent, { ...sent, volumes: [] }].map((d) => disksOf(d, 'darwin')[0]!).map((d) => `${d.usedPct}% ${d.level}`)
     }
-    for (const none of ['none', null, 0] as const) assert.deepEqual(await read(none), Array(4).fill('99% ok'), `shown, and not judged: ${none}`)
+    for (const none of ['none', null, null, null, null, 0] as const) assert.deepEqual(await read(none), Array(4).fill('99% ok'), `shown, and not judged: ${none}`)
     assert.deepEqual(await read(2e9), Array(4).fill('99% critical'))
     assert.deepEqual(await read(200e9), Array(4).fill('60% ok'))
     for (const none of [null, 0] as const) assert.deepEqual(await read(none), Array(4).fill('60% ok'), `no figure now: the last one stands in: ${none}`)
-    assert.deepEqual(await read(0), Array(4).fill('99% ok'), 'and once that is too old, it is as at first')
+    assert.deepEqual(await read(null), Array(4).fill('99% ok'), 'and once that is too old, it is as at first')
+    assert.deepEqual(await read(0), Array(4).fill('99% critical'), 'but with 0, there is nothing more to count')
 
     // Another disk, of any format, has no such figure: it is judged by what is free.
     for (other of ['/dev/disk5s1 on /Volumes/Media (apfs, local, journaled)', '/dev/disk6s1 on /Volumes/Card (exfat, local, noowners)']) {
@@ -190,6 +191,28 @@ describe("a Mac's free space", () => {
       for (let minute = 0; minute < 3; minute += 1) await second(0)
       assert.equal(await second(0), '99% critical', 'one that has had no figure for that long is judged without one')
     }
+  })
+
+  test('0 for the start-up disk from the first is judged once it has lasted', async () => {
+    let now = 0
+    const reader = new MacSystemReader({
+      platform: 'darwin',
+      mono: () => now,
+      cpuModel: 'none',
+      volumeName: () => 'Macintosh HD',
+      statfs: () => ({ bsize: 1000, blocks: 500_000_000, bavail: 1_000_000 }),
+      exec: async (file, args) => {
+        if (file === MOUNT_PATH) return { stdout: '/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)', error: null }
+        return { stdout: args[3] === MAC_FREE_SCRIPT ? '[0,0]' : '', error: null }
+      }
+    })
+    const levels: string[] = []
+    for (let minute = 0; minute < 5; minute += 1) {
+      await reader.refresh()
+      now += 61_000
+      levels.push(disksOf(reader.snapshot()!.disk, 'darwin')[0]!.level)
+    }
+    assert.deepEqual(levels, ['ok', 'ok', 'ok', 'critical', 'critical'])
   })
 
   test('another disk that does not answer never costs the start-up disk its figure', async () => {

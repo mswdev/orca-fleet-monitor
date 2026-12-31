@@ -215,6 +215,9 @@ type Slot = {
   latestKey: string | null
   /** `latest` came over SSH (src/ssh.ts), not from a plugin's log. */
   overSsh: boolean
+  /** Its last readings of its own came over SSH, though none may be coming now (paused): what
+   *  Disconnect ends. */
+  sshRead: boolean
   tracker: BeaconTracker
   beaconFresh: boolean
   beaconAge: number | null
@@ -900,6 +903,7 @@ export class FleetPoller {
     slot.latest = latest
     slot.latestKey = latest ? key : null
     slot.overSsh = key === null
+    slot.sshRead = slot.overSsh
     slot.beaconFresh = assessed.fresh
     slot.beaconAge = assessed.ageMs
     // A beacon without a Mac reading (a 1.1 build that drops it on a failed read) shows the one
@@ -1194,6 +1198,7 @@ export class FleetPoller {
       latest: null,
       latestKey: null,
       overSsh: false,
+      sshRead: false,
       tracker: emptyTracker(),
       beaconFresh: false,
       beaconAge: null,
@@ -1335,16 +1340,18 @@ export class FleetPoller {
     const reading = this.mode(now) === 'fast' || !this.deps.idleWhenSlow?.()
     const wanted = new Map<string, SshTarget>()
     for (const slot of this.slots.values()) {
-      const address = reading ? this.settings.sshMachines?.[slot.id] : undefined
+      const saved = this.settings.sshMachines?.[slot.id]
+      const address = reading ? saved : undefined
       if (address && slot.status === 'online' && (slot.overSsh || !slot.beaconFresh)) {
         wanted.set(slot.id, { address, windows: this.isWindows(slot) })
-      } else if (!address && slot.overSsh) {
+      } else if (!address && (slot.overSsh || (!saved && slot.sshRead))) {
         // Closed on purpose: its readings end here, and are not missed.
         this.clearBeacon(slot)
+        slot.lostPending = null
         // Disconnected, and not only paused: nor are those that had stopped before. One that stopped
         // answering Orca itself still has.
-        if (!this.settings.sshMachines?.[slot.id]) {
-          Object.assign(slot, { ownReadings: false, ownRun: null, lostPending: null })
+        if (!saved) {
+          Object.assign(slot, { sshRead: false, ownReadings: false, ownRun: null })
           if (slot.lost?.how === 'stale') Object.assign(slot, { lost: null, lostDiagSince: null })
         }
         this.remerge(slot, false)

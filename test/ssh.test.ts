@@ -570,13 +570,13 @@ describe('from "Connect" to the readings', () => {
   async function fleet(options: { settings?: Record<string, JsonValue>; offered?: boolean; mayKeep?: boolean } = {}) {
     const time = new FakeTime()
     const ssh = fakeSpawn()
-    const far = { paired: true, diag: true, plugin: false, cores: 8, platform: undefined as string | undefined, second: false }
+    const far = { paired: true, diag: true, plugin: false, cores: 8, platform: undefined as string | undefined, second: false, memoryPercent: 40 }
     const cli = new FakeCli(time, (args) => {
       if (args[0] === 'environment') {
         const env = { id: 'env-a', name: 'Render Farm', runtimeId: 'rt-a', hostPlatform: far.platform, endpoints: [{ id: 'e', endpoint: 'ws://192.0.2.7:6768' }], preferredEndpointId: 'e' }
         return okResult(envelope({ environments: far.paired ? [env, ...(far.second ? [{ ...env, id: 'env-b', name: 'Render Farm 2', runtimeId: 'rt-b' }] : [])] : [] }, { runtimeId: 'local' }))
       }
-      if (args[0] === 'diagnostics') return far.diag || !args.includes('--environment') ? okResult(diagnosticsFor({ collectedAt: time.now(), load1: 4, cores: far.cores })) : errorResult('unavailable', 'no answer')
+      if (args[0] === 'diagnostics') return far.diag || !args.includes('--environment') ? okResult(diagnosticsFor({ collectedAt: time.now(), load1: 4, cores: far.cores, memoryPercent: far.memoryPercent })) : errorResult('unavailable', 'no answer')
       if (args[0] === 'plugin' && args[1] === 'list') return okResult(envelope({ plugins: far.plugin && args.includes('--environment') ? [{ pluginKey: 'local.fleet-monitor', status: 'running' }] : [] }))
       if (isLogs('env-a')(args)) return okResult(beaconLogs({ key: 'local.fleet-monitor', lastT: time.now() - 1_000, count: 4, run: 'plugin', cpu: 12 }))
       return okResult(envelope(null))
@@ -782,6 +782,61 @@ describe('from "Connect" to the readings', () => {
     assert.equal(t.ssh.open().length, 0, 'paused')
     await t.run(2_000)
     assert.deepEqual(await said(), ['stale', 'critical'])
+    await t.mounted.deactivate()
+  })
+
+  test('Disconnect after a pause, with ssh not back: nothing is missed, and a calm figure ends the alert', async () => {
+    const t = await fleet({ settings: { backgroundMonitoring: false, sshMachines: JSON.stringify({ 'env-a': ADDRESS }) } })
+    t.far.platform = 'darwin'
+    const told = () => t.host.callsOf('notifications.show').length
+    await t.runWith(20_000, { platform: 'darwin', macMemory: macMemory({ total: 32 * GIB, pressure: 'critical', availablePercent: 4 }) })
+    t.ssh.last().exit(255)
+    await t.run(60_000)
+    assert.ok(told() > 0)
+    await t.run(5 * 60_000, false)
+    await t.run(2_000)
+    assert.equal((await t.machine()).lost?.how, 'stale')
+    await t.connect('')
+    await t.run(4 * 60_000)
+    assert.deepEqual([(await t.machine()).lost ?? null, (await t.machine()).health.level], [null, 'ok'])
+    const before = told()
+    t.far.memoryPercent = 99
+    await t.run(3 * 60_000)
+    assert.equal(told(), before + 1, 'the alert was over: a new one is told')
+    await t.mounted.deactivate()
+  })
+
+  test('readings that went silent just before a long pause, with a call still out, are not called lost after it', async () => {
+    const t = await fleet({ settings: { backgroundMonitoring: false, sshMachines: JSON.stringify({ 'env-a': ADDRESS }) } })
+    t.far.platform = 'darwin'
+    await t.runWith(20_000, { platform: 'darwin', macMemory: macMemory({ total: 32 * GIB, pressure: 'critical', availablePercent: 4 }) })
+    const told = t.host.callsOf('notifications.show').length
+    t.cli.hold = true
+    await t.run(20_000)
+    await t.run(60_000, false)
+    t.cli.hold = false
+    t.cli.release()
+    await t.run(60 * 60_000, false)
+    t.far.diag = false
+    await t.run(60_000)
+    assert.deepEqual([(await t.machine()).lost ?? null, t.host.callsOf('notifications.show').length], [null, told])
+    await t.mounted.deactivate()
+  })
+
+  test('its own plugin has taken over: removing the address takes nothing from it', async () => {
+    const t = await fleet()
+    await t.connect(ADDRESS)
+    await t.runWith(20_000)
+    t.far.plugin = true
+    await t.runWith(6 * 60_000)
+    const says = async () => {
+      const m = await t.machine()
+      return [m.tier, m.cpu.percent, m.beacon.pluginKey]
+    }
+    assert.deepEqual(await says(), ['full', 12, 'local.fleet-monitor'])
+    await t.orca().settings.set('sshMachines', '')
+    await t.run(1_000)
+    assert.deepEqual([await kept(t), await says()], [{}, ['full', 12, 'local.fleet-monitor']])
     await t.mounted.deactivate()
   })
 

@@ -966,9 +966,10 @@ export class MacSystemReader {
   private space: Held<VolumeSpace> | null = null
   private volumes: Held<VolumeReading[]> | null = null
   private disksTriedAt = Number.NEGATIVE_INFINITY
-  /** The bytes Finder last called available, by path; 0 where it has had no figure for a while,
-   *  which is never the start-up disk. */
+  /** The bytes Finder last called available, by path; 0 where it has had no figure for a while. */
   private readonly free = new Map<string, Held<number>>()
+  /** When it first had none for the start-up disk. */
+  private noFreeSince: number | null = null
   /** Whether each mount is a disk Time Machine backs up to, as last answered. */
   private backups = new Map<string, boolean>()
   private readonly volumeName: () => Promise<string | null> | string | null
@@ -1102,8 +1103,9 @@ export class MacSystemReader {
   }
 
   /** What Finder calls available at each of `paths`. A disk that is slow to answer is not asked:
-   *  one run answers for them all, so it would hold up the others' answers. The start-up disk always
-   *  has a figure, so 0 is no answer there. */
+   *  one run answers for them all, so it would hold up the others' answers. 0 counts once it has been
+   *  the answer for a while: at once for a disk that never had a figure, but for the start-up disk,
+   *  which is sure to have one. */
   private async readFree(paths: readonly string[]): Promise<void> {
     const asked = [...new Set(paths)].filter((path) => !this.volumesPending.has(path) && !this.volumesSlow.has(path))
     if (asked.length === 0) return
@@ -1111,7 +1113,8 @@ export class MacSystemReader {
     const now = this.mono()
     for (const [path, value] of parseMacFree(answer, asked)) {
       const last = this.free.get(path)
-      if (value > 0 || (!isStartup(path) && (!last?.value || now - last.at > SYSTEM_MAX_AGE.spaceMs))) this.free.set(path, { value, at: now })
+      const since = last?.at ?? (isStartup(path) ? (this.noFreeSince ??= now) : Number.NEGATIVE_INFINITY)
+      if (value > 0 || last?.value === 0 || now - since > SYSTEM_MAX_AGE.spaceMs) this.free.set(path, { value, at: now })
     }
   }
 
