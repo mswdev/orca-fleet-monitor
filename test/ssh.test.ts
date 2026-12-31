@@ -4,7 +4,9 @@
 // another Node, once. Every address and name here is invented.
 import { spawn } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
@@ -16,7 +18,7 @@ import type { FleetSnapshot, ProcessList, SshProblem } from '../src/model.ts'
 import { startFleetMonitor, type FleetMonitor } from '../src/monitor.ts'
 import { encodeProcessLine } from '../src/process-line.ts'
 import { readSettings } from '../src/settings.ts'
-import { mismatch, MEMORY_TOLERANCE, NO_NODE, remoteProgram, RETRY_MAX_MS, RETRY_MIN_MS, SILENCE_MS, sshArguments, SshLinks, sshProblem, type SshTarget } from '../src/ssh.ts'
+import { knownHostsFile, mismatch, MEMORY_TOLERANCE, NO_NODE, remoteProgram, RETRY_MAX_MS, RETRY_MIN_MS, SILENCE_MS, sshArguments, SshLinks, sshProblem, type SshTarget } from '../src/ssh.ts'
 import { beaconLogs, diagnosticsFor, envelope, errorResult, FakeCli, FakeTime, flush, isLogs, localSample, okResult } from './helpers.ts'
 
 const GIB = 2 ** 30
@@ -40,6 +42,17 @@ class FakeSsh extends EventEmitter {
 
   say(text: string): void {
     this.stdout.emit('data', text)
+  }
+
+  /** The file it was given to write a new key to. */
+  get keyFile(): string {
+    return this.args.map((arg) => /^UserKnownHostsFile="(.+)"$/.exec(arg)?.[1]).find(Boolean) ?? ''
+  }
+
+  /** A machine names its key, and `ssh` takes and writes it. */
+  offer(named: string, line = ''): void {
+    if (line && this.keyFile) writeFileSync(this.keyFile, `${line}\n`)
+    this.stderr.emit('data', named)
   }
 
   exit(code: number | null, errors = ''): void {
@@ -104,6 +117,8 @@ describe('what is run', () => {
       '-o', 'ServerAliveCountMax=3',
       '-o', 'ClearAllForwardings=yes',
       '-o', 'ForwardAgent=no',
+      '-o', 'ForwardX11=no',
+      '-o', 'Tunnel=no',
       '-o', 'RemoteCommand=none',
       '-o', 'PermitLocalCommand=no',
       '-o', 'ControlPath=none',
@@ -114,8 +129,9 @@ describe('what is run', () => {
       ADDRESS
     ])
     assert.deepEqual(
-      sshArguments(ADDRESS, false, true),
-      args.map((arg) => (arg === 'StrictHostKeyChecking=yes' ? 'StrictHostKeyChecking=accept-new' : arg))
+      sshArguments(ADDRESS, false, 'C:\\Users\\Sam Doe\\known_hosts'),
+      args.flatMap((arg) => (arg === 'StrictHostKeyChecking=yes' ? ['StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile="C:/Users/Sam Doe/known_hosts"'] : [arg])),
+      'a new key goes to a file of its own, whose path ssh reads whole'
     )
   })
 
@@ -203,8 +219,13 @@ describe('is it the machine Orca means?', () => {
   })
 })
 
-const KEY = 'ssh-ed25519 SHA256:w7SxhL2U/OEdVVR17JmbmdBuCtmEEzU/p/vtzCcxUd8'
+/** Two real keys, made for this: as `ssh` names them, and as it writes them. */
+const KEY = 'ssh-ed25519 SHA256:rZNP2XixHbV+oTo4wcZjmPX9ZhMkgXekuw9zycJJlkU'
+const KEY_LINE = 'far.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFZKnlKuZi4b5OOFsNJ8D1x/AWedsEeQE0KOxhIGJ0ak'
+const OTHER_KEY = 'ssh-ed25519 SHA256:XEb6ggOl7P8OENqpzkkq6bBEByuHXQ8q01ZIOm4a8gc'
+const OTHER_LINE = 'far.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDfUdQMZxawHWeimxDqj1SAuH22h2YQsDlmIMB9ZU6OT'
 const OFFERED = `debug1: Server host key: ${KEY}\r\n`
+const OFFERED_OTHER = `debug1: Server host key: ${OTHER_KEY}\r\n`
 const UNKNOWN_KEY = 'No ED25519 host key is known for [127.0.0.1]:22931 and you have requested strict checking.\r\nHost key verification failed.\r\n'
 const CHANGED_KEY =
   '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\nOffending ED25519 key in /home/sam/.ssh/known_hosts:1\r\nHost key for [127.0.0.1]:22931 has changed and you have requested strict checking.\r\nHost key verification failed.\r\n'
@@ -357,44 +378,112 @@ describe('a connection', () => {
     t.press(KEY)
     assert.equal(t.ssh.started.length, before + 1, 'pressed twice, connected once')
     assert.equal(checking(t.ssh.last()), 'StrictHostKeyChecking=accept-new')
-    t.ssh.last().stderr.emit('data', OFFERED)
-    t.ssh.last().say(farLine(t.time.now()))
+    const trusted = t.ssh.last()
+    trusted.offer(OFFERED, KEY_LINE)
+    trusted.say(farLine(t.time.now()))
     t.all.settle('env-a', null)
     assert.equal(t.all.view('env-a').state, 'connected')
-    t.ssh.last().exit(255)
+    trusted.exit(255)
     t.run(RETRY_MIN_MS)
     assert.equal(checking(t.ssh.last()), 'StrictHostKeyChecking=yes', 'and never again')
   })
 
-  test('another key than the one shown: nothing is handed on, whatever it writes, until a person asks', () => {
+  /** "Trust and connect" pressed for KEY; `file` is the person's own known_hosts, in a home whose
+   *  path holds a space, and `asked` answers `ssh -G` with it, if it was run. */
+  function trusted(key = KEY) {
     const t = links()
-    t.ssh.last().exit(255, refused(UNKNOWN_KEY))
-    t.press(KEY)
-    t.ssh.last().stderr.emit('data', `debug1: Server host key: ssh-ed25519 SHA256:other\r\n${OFFERED}`)
-    t.ssh.last().say(farLine(t.time.now()))
-    t.all.settle('env-a', null)
-    assert.deepEqual(t.all.view('env-a'), { state: 'failed', problem: { kind: 'key-changed' } })
-    assert.deepEqual(t.handed, [])
-    const { length } = t.ssh.started
-    t.run(RETRY_MAX_MS * 2)
-    assert.equal(t.ssh.started.length, length)
+    const home = mkdtempSync(path.join(os.tmpdir(), 'fleet monitor test '))
+    const file = path.join(home, '.ssh', 'known_hosts')
+    t.ssh.last().exit(255, refused(UNKNOWN_KEY).replace(KEY, key))
+    t.press(key)
+    const child = t.ssh.last()
+    const asked = (): readonly string[] | null => {
+      const last = t.ssh.last()
+      if (last === child) return null
+      last.say(`user build\nuserknownhostsfile ${file} ${file}2\nport 22\n`)
+      last.exit(0)
+      return last.args
+    }
+    const done = (): void => {
+      assert.equal(existsSync(path.dirname(child.keyFile)), false, 'the file made for it is gone')
+      rmSync(home, { recursive: true })
+    }
+    return { ...t, child, file, asked, done }
+  }
+
+  test('the key a person said to trust is kept where their own ssh looks, whether or not it lets them in', () => {
+    for (const before of [null, '', 'old.example ssh-ed25519 AAAA\n', 'old.example ssh-ed25519 AAAA']) {
+      const t = trusted()
+      if (before !== null) {
+        mkdirSync(path.dirname(t.file))
+        writeFileSync(t.file, before)
+      }
+      // A second key, as `UpdateHostKeys` would add one, was not shown to anyone.
+      t.child.offer(OFFERED, `${KEY_LINE}\n${OTHER_LINE}`)
+      if (before === null) t.child.exit(255, 'build@far.example: Permission denied (publickey).\n')
+      else {
+        t.child.say(farLine(t.time.now()))
+        t.all.settle('env-a', null)
+      }
+      assert.equal(t.all.view('env-a').state, before === null ? 'failed' : 'connected')
+      assert.deepEqual(t.asked(), ['-G', '--', ADDRESS])
+      assert.equal(readFileSync(t.file, 'utf8'), `${before ? `${before.trim()}\n` : ''}${KEY_LINE}\n`)
+      if (before === null && process.platform !== 'win32') assert.deepEqual([t.file, path.dirname(t.file)].map((made) => statSync(made).mode & 0o777), [0o600, 0o700])
+      t.done()
+    }
   })
 
-  test('another key, and then no reading either: still said, and not connected to again by itself', () => {
-    for (const [errors, expected] of [
-      ['debug1: Server host key: ssh-ed25519 SHA256:other\r\nbuild@far.example: Permission denied (publickey).\r\n', 'key-changed'],
-      ['ssh: connect to host far.example port 22: Connection refused\r\n', 'unreachable']
-    ] as const) {
-      const t = links()
-      t.ssh.last().exit(255, refused(UNKNOWN_KEY))
-      t.press(KEY)
-      t.ssh.last().exit(255, errors)
-      assert.equal(t.all.view('env-a').problem?.kind, expected)
-      const { length } = t.ssh.started
-      t.run(RETRY_MAX_MS * 2)
-      assert.equal(t.ssh.started.length === length, expected === 'key-changed')
-      assert.equal(checking(t.ssh.last()), expected === 'key-changed' ? 'StrictHostKeyChecking=accept-new' : 'StrictHostKeyChecking=yes')
+  test('another key answers after trust: ended as soon as ssh names it, known_hosts untouched, until a person asks', () => {
+    const t = trusted()
+    t.child.offer(OFFERED_OTHER, OTHER_LINE)
+    assert.equal(t.child.killed, true, 'before it has said anything')
+    assert.deepEqual(t.all.view('env-a'), { state: 'failed', problem: { kind: 'key-changed' } })
+    t.child.say(farLine(t.time.now()))
+    t.child.exit(255, `${OFFERED}build@far.example: Permission denied (publickey).\n`)
+    t.all.settle('env-a', null)
+    const { length } = t.ssh.started
+    t.run(RETRY_MAX_MS * 2)
+    assert.deepEqual([t.handed, t.ssh.started.length, t.asked(), existsSync(t.file)], [[], length, null, false])
+    assert.deepEqual(t.all.view('env-a').problem, { kind: 'key-changed' })
+    t.press()
+    assert.equal(checking(t.ssh.last()), 'StrictHostKeyChecking=yes')
+    t.done()
+  })
+
+  test('the key is checked in what ssh wrote, not only in what it seemed to say', () => {
+    // The last is the fingerprint of nothing at all, which is what an empty line holds.
+    for (const [key, line] of [[KEY, ''], [KEY, OTHER_LINE], ['ssh-ed25519 SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU', OTHER_LINE]] as const) {
+      const t = trusted(key)
+      t.child.offer(OFFERED.replace(KEY, key), line)
+      t.child.say(farLine(t.time.now()))
+      t.all.settle('env-a', null)
+      assert.deepEqual([t.all.view('env-a').problem, t.child.killed, t.handed, t.asked()], [{ kind: 'key-changed' }, true, [], null])
+      t.done()
     }
+  })
+
+  test('trusted, and it ended before there was a key: tried again, without taking one', () => {
+    const t = trusted()
+    t.child.exit(255, 'ssh: connect to host far.example port 22: Connection refused\r\n')
+    assert.equal(t.all.view('env-a').problem?.kind, 'unreachable')
+    assert.equal(t.asked(), null)
+    t.run(RETRY_MAX_MS)
+    assert.equal(checking(t.ssh.last()), 'StrictHostKeyChecking=yes')
+    t.done()
+  })
+
+  test('where ssh keeps the keys it learns, from what it says of its settings', () => {
+    const cases: [string, string | null][] = [
+      ['/home/sam/.ssh/known_hosts /home/sam/.ssh/known_hosts2', '/home/sam/.ssh/known_hosts'],
+      ['/Users/Sam Doe/my keys/known_hosts /Users/Sam Doe/my keys/known_hosts2', '/Users/Sam Doe/my keys/known_hosts'],
+      ['C:\\Users\\Sam Doe/.ssh/known_hosts C:\\Users\\Sam Doe/.ssh/known_hosts2', 'C:\\Users\\Sam Doe/.ssh/known_hosts'],
+      ['~/.ssh/known_hosts ~/.ssh/known_hosts2', `${os.userInfo().homedir}/.ssh/known_hosts`],
+      ['/home/sam/one', '/home/sam/one'],
+      ['none', null],
+      ['/dev/null', null]
+    ]
+    for (const [files, expected] of cases) for (const end of ['\n', '\r\n']) assert.equal(knownHostsFile(`port 22${end}globalknownhostsfile /etc/ssh/ssh_known_hosts${end}userknownhostsfile ${files}${end}tunnel false${end}`), expected, files)
+    assert.equal(knownHostsFile(''), null)
   })
 
   test('a changed key is never taken', () => {
@@ -631,7 +720,7 @@ describe('from "Connect" to the readings', () => {
     for (let press = 0; press < 2; press += 1) await t.mounted.request('fleet.ssh', { id: 'env-a', address: ADDRESS, trust: KEY })
     assert.equal(t.ssh.started.length, 2)
     assert.ok(t.ssh.last().args.includes('StrictHostKeyChecking=accept-new'))
-    t.ssh.last().stderr.emit('data', OFFERED)
+    t.ssh.last().offer(OFFERED, KEY_LINE)
     await t.runWith(10_000)
     assert.equal((await t.machine()).ssh?.state, 'connected')
   })

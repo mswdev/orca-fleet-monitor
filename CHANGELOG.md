@@ -37,7 +37,7 @@ Update Fleet Monitor on each machine you want separate GPUs from, and on the com
 
 Thanks to [@WiserZhou](https://github.com/WiserZhou), [@GreatJambo](https://github.com/GreatJambo), [@pigeonstorm](https://github.com/pigeonstorm), [@weiwei02](https://github.com/weiwei02) and [@zhtguan](https://github.com/zhtguan), whose issues and pull requests this release is built on.
 
-1,066 tests.
+1,069 tests.
 
 ## 1.6.1
 

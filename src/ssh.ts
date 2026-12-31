@@ -5,13 +5,16 @@
 //
 // One `ssh` per machine, without a shell on this side and without a prompt: the person's own ssh
 // settings, keys and agent apply, and a machine that would ask for anything is a failure to show.
-// A key this computer does not know is one: `ssh` takes it, and keeps it where a terminal would,
-// only once a person has seen its fingerprint and said so.
+// A key this computer does not know is one: only once a person has seen its fingerprint and said
+// so is that key, and no other, taken and kept where a terminal would look for it (`saveKey`).
 // What a machine sends is held until src/poller.ts has compared it with what Orca says of that
 // machine (`mismatch`), so an address that leads elsewhere never shows one machine's readings
 // under another's name. Nothing here is logged: the plugin's log can be read by paired machines.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir, userInfo } from 'node:os'
+import path from 'node:path'
 import { BEACON_PREFIX, decodeBeacon } from './beacon.ts'
 import { clipText, COUNT_LIMITS, oneLine } from './bounds.ts'
 import { killTree, type Spawner } from './cli.ts'
@@ -37,6 +40,7 @@ export const MEMORY_TOLERANCE = 0.02
 const MAX_LINE = 16 * 1024
 const MAX_ERRORS = 4 * 1024
 const DETAIL_MAX = 200
+const KEY_FILE = 'known_hosts'
 
 // --- what goes there ----------------------------------------------------------------------------
 
@@ -45,8 +49,11 @@ const OPTIONS = [
   'ConnectTimeout=10',
   'ServerAliveInterval=15',
   'ServerAliveCountMax=3',
+  // One channel, for the readings: these are the settings of a person's that would open others.
   'ClearAllForwardings=yes',
   'ForwardAgent=no',
+  'ForwardX11=no',
+  'Tunnel=no',
   'RemoteCommand=none',
   'PermitLocalCommand=no',
   // Its own connection: neither one a person's terminals share, nor one they would then share.
@@ -56,9 +63,11 @@ const OPTIONS = [
   'LogLevel=DEBUG1'
 ]
 
-/** `trust`: take a key this computer does not know. A key that has changed is refused either way. */
-export function sshArguments(address: string, windows: boolean, trust = false): string[] {
-  const options = [...OPTIONS, `StrictHostKeyChecking=${trust ? 'accept-new' : 'yes'}`]
+/** Only a key this computer knows is taken; or, with `keyFile`, any, and written to that file alone.
+ *  Its path is in quotes, as it can hold a space, and has no `\`, which `ssh` can read as more. */
+export function sshArguments(address: string, windows: boolean, keyFile = ''): string[] {
+  const keys = keyFile ? ['StrictHostKeyChecking=accept-new', `UserKnownHostsFile="${keyFile.replaceAll('\\', '/')}"`] : ['StrictHostKeyChecking=yes']
+  const options = [...OPTIONS, ...keys]
   return ['-T', ...options.flatMap((option) => ['-o', option]), '--', address, windows ? WINDOWS_LAUNCHER : LAUNCHER]
 }
 
@@ -170,6 +179,17 @@ export function sshProblem(code: number | null, stderr: string, key: string): Ss
   return { kind: unreachable ? 'unreachable' : 'other', detail }
 }
 
+/** The fingerprint of the key in a line of a known_hosts file, as KEY_OFFERED has it. */
+const fingerprint = (line: string): string => `SHA256:${createHash('sha256').update(Buffer.from(line.split(' ')[2] ?? '', 'base64')).digest('base64').slice(0, -1)}`
+
+/** Where a person's `ssh` keeps the keys it learns, from what `ssh -G` prints: the first of its
+ *  files, which stand in one line with nothing around a path that holds a space. Null for none.
+ *  Before 8.4 `ssh` prints `~` as it is. */
+export function knownHostsFile(settings: string): string | null {
+  const file = /^userknownhostsfile (?!\/dev\/null)((?:~|[a-z]:)?[\\/].*?)(?= (?:~|[a-z]:)?[\\/]|\r?$)/im.exec(settings)?.[1]
+  return file?.replace(/^~/, () => userInfo().homedir) ?? null
+}
+
 export type SshTarget = { address: string; windows: boolean }
 
 type Link = SshTarget & {
@@ -181,8 +201,10 @@ type Link = SshTarget & {
   key: string
   /** Lines not handed on yet: all of them until the machine is checked, then up to a beacon. */
   held: { line: string }[]
-  /** The key a person was shown and said to trust, for the one connection that may take it. */
+  /** The key a person was shown and said to trust, for the one connection that may take it; and
+   *  the folder of the file `ssh` writes that connection's key to, until `saveKey`. */
   trust: string
+  folder: string
   /** Its first beacon, until it has been compared with what Orca says of the machine. */
   unchecked: BeaconRecord | null
   checked: boolean
@@ -224,7 +246,7 @@ export class SshLinks {
     for (const [id, target] of wanted) {
       let link = this.links.get(id)
       if (!link) {
-        link = { ...target, child: null, rest: '', errors: '', key: '', trust: '', held: [], unchecked: null, checked: false, heardAt: now, problem: null, failures: 0, retryAt: now }
+        link = { ...target, child: null, rest: '', errors: '', key: '', trust: '', folder: '', held: [], unchecked: null, checked: false, heardAt: now, problem: null, failures: 0, retryAt: now }
         this.links.set(id, link)
       }
       link.windows = target.windows
@@ -262,7 +284,7 @@ export class SshLinks {
   settle(id: string, problem: SshProblem | null): void {
     const link = this.links.get(id)
     if (!link?.unchecked) return
-    if (problem || (link.trust && link.key !== link.trust)) {
+    if (problem || (link.trust && !this.saveKey(link))) {
       this.fail(id, link, problem ?? { kind: 'key-changed' })
       return
     }
@@ -282,7 +304,8 @@ export class SshLinks {
     const platform = this.deps.platform ?? process.platform
     let child: ChildProcess
     try {
-      child = (this.deps.spawn ?? spawn)('ssh', sshArguments(link.address, link.windows, link.trust !== ''), {
+      if (link.trust) link.folder = mkdtempSync(path.join(tmpdir(), 'fleet-monitor-'))
+      child = (this.deps.spawn ?? spawn)('ssh', sshArguments(link.address, link.windows, link.folder && path.join(link.folder, KEY_FILE)), {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,
@@ -301,9 +324,12 @@ export class SshLinks {
       if (link.child === child) this.read(id, link, text)
     })
     child.stderr?.setEncoding('utf8').on('data', (text: string) => {
+      if (link.child !== child) return
       const errors = link.errors + text
       link.key ||= KEY_OFFERED.exec(errors)?.[1] ?? ''
       link.errors = errors.slice(-MAX_ERRORS)
+      // Trusted for one key, and offered another.
+      if (link.trust && link.key && link.key !== link.trust) this.fail(id, link, { kind: 'key-changed' })
     })
     child.on('error', (error: NodeJS.ErrnoException) => {
       if (link.child === child) this.fail(id, link, error.code === 'ENOENT' ? { kind: 'no-ssh' } : { kind: 'other', detail: clipText(oneLine(error.message), DETAIL_MAX) })
@@ -334,9 +360,6 @@ export class SshLinks {
   }
 
   private fail(id: string, link: Link, problem: SshProblem): void {
-    // Trusted for one key, and then it offered another, which `ssh` has kept: however this ended,
-    // it is not connected to again by itself.
-    if (link.trust && link.key && link.key !== link.trust) problem = { kind: 'key-changed' }
     this.close(link)
     link.failures += 1
     link.problem = problem
@@ -357,5 +380,41 @@ export class SshLinks {
     const { child } = link
     Object.assign(link, { child: null, held: [], unchecked: null, checked: false })
     if (child && child.exitCode === null && child.signalCode === null) (this.deps.kill ?? ((c) => killTree(c, this.deps.platform)))(child)
+    this.saveKey(link)
+  }
+
+  /** Puts the key a person said to trust where their own `ssh` looks for it, and removes the file
+   *  `ssh` wrote it to. False, and nothing is kept, if that file holds no such key: what `ssh`
+   *  says of a key can be imitated on the way (KEY_OFFERED), and the key itself cannot. */
+  private saveKey(link: Link): boolean {
+    const { folder, trust, address } = link
+    if (!folder) return false
+    link.folder = ''
+    let lines: string[] = []
+    try {
+      const written = path.join(folder, KEY_FILE)
+      // Not there where the connection ended before there was a key.
+      if (existsSync(written)) lines = readFileSync(written, 'utf8').split('\n').filter((line) => line && fingerprint(line) === trust.split(' ')[1])
+      rmSync(folder, { recursive: true, force: true })
+    } catch {
+      // Windows does not remove a file while it is open. It holds no secret.
+    }
+    if (!lines.length) return false
+    const child = (this.deps.spawn ?? spawn)('ssh', ['-G', '--', address], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, shell: false, timeout: 10_000 })
+    let settings = ''
+    child.stdout?.setEncoding('utf8').on('data', (text: string) => (settings += text))
+    child.on('error', () => {})
+    child.on('close', () => {
+      try {
+        const file = knownHostsFile(settings)
+        if (!file) return
+        mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+        const unended = existsSync(file) && /[^\n]$/.test(readFileSync(file, 'utf8'))
+        appendFileSync(file, `${unended ? '\n' : ''}${lines.join('\n')}\n`, { mode: 0o600 })
+      } catch {
+        // Not a file this person may write to: they are asked again next time, as by `ssh`.
+      }
+    })
+    return true
   }
 }
