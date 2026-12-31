@@ -1296,7 +1296,13 @@ export class FleetPoller {
   private sshView(slot: Slot): SshView | null {
     if (!this.deps.ssh) return null
     const suggested = slot.address ?? (isSshAddress(slot.name) ? slot.name : '')
-    return { address: this.settings.sshMachines?.[slot.id] ?? null, suggested, ...this.deps.ssh.view(slot.id) }
+    return { address: this.settings.sshMachines?.[slot.id] ?? null, suggested, ...this.deps.ssh.view(slot.id), ...(this.isWindows(slot) ? { windows: true } : {}) }
+  }
+
+  /** Whether a machine that may not have sent anything yet is a Windows one. */
+  private isWindows(slot: Slot): boolean {
+    const platform = slot.platform ?? slot.latest?.platform ?? null
+    return platform ? platform === 'win32' : slot.diag !== null && !loadReported(slot.diag.host)
   }
 
   /** Memory just became elevated: with no panel open, the read that carries it comes about every
@@ -1331,12 +1337,11 @@ export class FleetPoller {
     for (const slot of this.slots.values()) {
       const address = reading ? this.settings.sshMachines?.[slot.id] : undefined
       if (address && slot.status === 'online' && (slot.overSsh || !slot.beaconFresh)) {
-        const platform = slot.platform ?? slot.latest?.platform ?? null
-        const windows = platform ? platform === 'win32' : slot.diag !== null && !loadReported(slot.diag.host)
-        wanted.set(slot.id, { address, windows })
+        wanted.set(slot.id, { address, windows: this.isWindows(slot) })
       } else if (!address && slot.overSsh) {
         // Closed on purpose: its readings end here, and are not missed.
         this.clearBeacon(slot)
+        Object.assign(slot, { ownReadings: false, ownRun: null, lost: null, lostDiagSince: null, lostPending: null })
         this.remerge(slot, false)
         this.changed()
       }

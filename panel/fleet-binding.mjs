@@ -925,19 +925,19 @@ function winDetailOf(m, total) {
 
 /** Reading a machine over SSH, for its page: offered to a basic one, and shown while an address is
  *  kept for it. An offline machine is not connected to: it is `waiting`. */
-function sshOf(machine, online, platform) {
-  const { address, suggested, state, problem } = machine.ssh
+function sshOf(machine, online) {
+  const { address, suggested, state, problem, windows } = machine.ssh
   return {
     address: address ? plainText(address) : null,
     suggested: suggested ?? '',
     // `off` with an address: saved a moment ago, and not started yet.
     state: !address ? 'off' : !online ? 'waiting' : state === 'off' ? 'connecting' : state,
-    problem: online && problem ? { ...problem, ...(problem.detail ? { detail: plainText(problem.detail) } : {}), ...(problem.key ? { command: keyCommand(problem.key, platform) } : {}) } : null
+    problem: online && problem ? { ...problem, ...(problem.detail ? { detail: plainText(problem.detail) } : {}), ...(problem.key ? { command: keyCommand(problem.key, windows) } : {}) } : null
   }
 }
 
 /** What shows a machine's own SSH key on that machine, to compare with the one it offered. */
-const keyCommand = (key, platform) => `ssh-keygen -lf ${platform === 'win32' ? 'C:\\ProgramData\\ssh\\' : '/etc/ssh/'}ssh_host_${/ed25519|ecdsa/.exec(key)?.[0] ?? 'rsa'}_key.pub`
+const keyCommand = (key, windows) => `ssh-keygen -lf ${windows ? 'C:\\ProgramData\\ssh\\' : '/etc/ssh/'}ssh_host_${/ed25519|ecdsa/.exec(key)?.[0] ?? 'rsa'}_key.pub`
 
 /** Why a memory pressure reading is all there is for a Mac, and what would add RAM in use. */
 function pressureNoteOf(m, local, basic) {
@@ -1044,7 +1044,7 @@ function systemOf(m, history, now) {
           ioAgeSec: ageSecOf(disk.ioAgeMs),
           read: seriesOf(history, 'dr', now),
           write: seriesOf(history, 'dw', now),
-          volumes: disksOf({ totalBytes: total, usedBytes: used === null ? null : Math.min(used, total), volumes: volumesOf(disk.volumes) }, m.host?.platform)
+          volumes: disksOf({ totalBytes: total, usedBytes: used === null ? null : Math.min(used, total), unjudged: disk.unjudged === true, volumes: volumesOf(disk.volumes) }, m.host?.platform)
         }
       : null,
     gpu: devices.length > 0 ? { pct: highest(devices.map((d) => d.pct)), ageSec: ageSecOf(gpu.ageMs), rule: null, ...seriesOf(busiestGpu(history), 'gpu', now), devices } : null,
@@ -1083,7 +1083,7 @@ function volumesOf(raw) {
     const total = nonNegative(v.totalBytes)
     const used = nonNegative(v.usedBytes)
     if (!name || !total || used === null) continue
-    out.push({ name, totalBytes: total, usedBytes: Math.min(used, total), main: v.main === true, backup: v.backup === true })
+    out.push({ name, totalBytes: total, usedBytes: Math.min(used, total), main: v.main === true, unjudged: v.unjudged === true })
   }
   return out.sort((a, b) => Number(b.main) - Number(a.main))
 }
@@ -1265,7 +1265,7 @@ function toMachine(m, thresholds, now, context) {
     workspaces: online ? workspacesOf(m.workspaces, cores) : [],
     // One read over SSH, or about to be, is not offered the other way too.
     install: !local && online && basic && !m.ssh?.address ? installHintOf(m, context, isMac) : null,
-    ssh: m.ssh && (online ? basic || overSsh : m.ssh.address) ? sshOf(m, online, platform) : null,
+    ssh: m.ssh && (online ? basic || overSsh : m.ssh.address) ? sshOf(m, online) : null,
     // The Fleet Monitor it runs: this computer's is the panel's own; a paired machine's, from its
     // beacon (one that names none is older than FIRST_VERSIONED). withParity() adds the rest. One
     // read over SSH runs none.

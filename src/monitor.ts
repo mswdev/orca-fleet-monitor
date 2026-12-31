@@ -132,6 +132,7 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
 
   // Status bar: debounced, skipped when unchanged, and given up on where there is none.
   let statusTimer: unknown = null
+  let sshSaving: Promise<void> = Promise.resolve()
   let lastStatus: StatusBarView | null = null
   let unavailableSince: number | null = null
   let nextStatusRetryAt = 0
@@ -323,10 +324,15 @@ export async function startFleetMonitor(orca: WorkerOrca, deps: MonitorDeps): Pr
       if (!id || address === null) throw Object.assign(new Error('fleet.ssh needs { id, address }'), { code: 'invalid_params' })
       activePoller.heartbeat()
       if (!activePoller.stateOf(id)?.ssh || (address && !isSshAddress(address))) return { ok: false }
-      // Machines no longer paired are left out of what is saved.
-      const saved = Object.entries({ ...settings.sshMachines, [id]: address }).filter(([key, value]) => value && activePoller.stateOf(key))
-      await orca.settings.set(SSH_SETTING, saved.length > 0 ? JSON.stringify(Object.fromEntries(saved)) : '')
-      await reloadSettings()
+      // One at a time: each saves the whole list, with its own change in it.
+      const saving = sshSaving.then(async () => {
+        // Machines no longer paired are left out of what is saved.
+        const saved = Object.entries({ ...settings.sshMachines, [id]: address }).filter(([key, value]) => value && activePoller.stateOf(key))
+        await orca.settings.set(SSH_SETTING, saved.length > 0 ? JSON.stringify(Object.fromEntries(saved)) : '')
+        await reloadSettings()
+      })
+      sshSaving = saving.catch(() => {})
+      await saving
       activePoller.retrySsh(id, trust)
       return { ok: true }
     }),

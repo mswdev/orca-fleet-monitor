@@ -687,6 +687,12 @@ describe('LinuxSystemReader', () => {
     assert.deepEqual(NVIDIA_SMI_ARGS, ['--query-gpu=utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'], 'the query of 1.5 and 1.6, unchanged')
     assert.deepEqual(pc.reader.snapshot()!.gpu, { percent: 91 }, 'the busiest, and no list')
     assert.equal(pc.reader.snapshot()!.temp?.gpuC, 66)
+    // With another card beside it, a list of that one alone would hide the busiest.
+    pc.files.set('/sys/class/drm/card1/device/uevent', 'DRIVER=amdgpu\nPCI_ID=1002:744C\nPCI_SLOT_NAME=0000:c1:00.0\n')
+    pc.files.set('/sys/class/drm/card1/device/gpu_busy_percent', '2\n')
+    pc.state.t = SYSTEM_CADENCE.gpuMs
+    await pc.reader.refresh()
+    assert.deepEqual(pc.reader.snapshot()!.gpu, { percent: 91 })
   })
 
   test("GPU: an AMD card's memory, temperature and power; a sleeping card, and one nvidia-smi gave, are not read", async () => {

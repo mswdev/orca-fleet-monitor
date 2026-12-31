@@ -190,9 +190,12 @@ export class MemoryAlerts {
     if (!this.deps.disksEnabled?.()) return null
     const track = this.track(reading.id)
     const due: { run: Run; disk: Disk; level: AlertLevel }[] = []
-    for (const disk of reading.disks) {
+    for (const [i, disk] of reading.disks.entries()) {
+      // Says nothing, as a gap does.
+      if (disk.unjudged) continue
       const { usedBytes, totalBytes } = disk
-      const key = disk.main ? '' : (disk.name ?? '')
+      // Two can have one name: the first and the second of it.
+      const key = disk.main ? '' : `${reading.disks.slice(0, i).filter((d) => !d.main && d.name === disk.name).length} ${disk.name}`
       const last = track.disks.get(key)
       if (last && last.usedBytes === usedBytes && last.totalBytes === totalBytes && reading.at - (last.lastAt ?? 0) < SYSTEM_MAX_AGE.spaceMs) continue
       const run = Object.assign(last ?? newRun(), { usedBytes, totalBytes })

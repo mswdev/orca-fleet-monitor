@@ -2,7 +2,7 @@
 // and ended, and the whole way from "Connect" to a machine's readings through the real wiring
 // (src/monitor.ts). `ssh` is a stand-in everywhere; the program that is sent is run for real, by
 // another Node, once. Every address and name here is invented.
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
@@ -14,12 +14,12 @@ import { toFleet } from '../panel/fleet-binding.mjs'
 import { decodeBeacon, encodeBeacon } from '../src/beacon.ts'
 import { COUNT_LIMITS, isSshAddress } from '../src/bounds.ts'
 import type { Spawner } from '../src/cli.ts'
-import type { FleetSnapshot, ProcessList, SshProblem } from '../src/model.ts'
+import type { FleetSnapshot, LocalSample, ProcessList, SshProblem } from '../src/model.ts'
 import { startFleetMonitor, type FleetMonitor } from '../src/monitor.ts'
 import { encodeProcessLine } from '../src/process-line.ts'
 import { readSettings } from '../src/settings.ts'
 import { knownHostsFile, mismatch, MEMORY_TOLERANCE, NO_NODE, remoteProgram, RETRY_MAX_MS, RETRY_MIN_MS, SILENCE_MS, sshArguments, SshLinks, sshProblem, type SshTarget } from '../src/ssh.ts'
-import { beaconLogs, diagnosticsFor, envelope, errorResult, FakeCli, FakeTime, flush, isLogs, localSample, okResult } from './helpers.ts'
+import { beaconLogs, diagnosticsFor, envelope, errorResult, FakeCli, FakeTime, flush, isLogs, localSample, macMemory, okResult } from './helpers.ts'
 
 const GIB = 2 ** 30
 const ADDRESS = 'build@far.example'
@@ -77,14 +77,15 @@ function fakeSpawn() {
 }
 
 /** What the machine that `diagnosticsFor` describes writes: 8 cores and 32 GB, on Linux. */
-function farLine(t: number, over: { seq?: number; run?: string; cores?: number; total?: number; platform?: string; cpu?: number } = {}): string {
+function farLine(t: number, over: { seq?: number; run?: string; cores?: number; total?: number; platform?: string; cpu?: number; macMemory?: LocalSample['macMemory'] } = {}): string {
   const cores = over.cores ?? 8
   const sample = localSample({
     t,
     platform: over.platform ?? 'linux',
     cores,
     cpu: { total: over.cpu ?? 61, perCore: Array.from({ length: cores }, () => over.cpu ?? 61) },
-    memory: { total: over.total ?? 32 * GIB, free: 8 * GIB }
+    memory: { total: over.total ?? 32 * GIB, free: 8 * GIB },
+    macMemory: over.macMemory
   })
   return `${encodeBeacon(sample, { run: over.run ?? 'far1', seq: over.seq ?? 1, intervalMs: 5_000, processes: true, version: '9.9.9' })!}\n`
 }
@@ -133,6 +134,14 @@ describe('what is run', () => {
       args.flatMap((arg) => (arg === 'StrictHostKeyChecking=yes' ? ['StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile="C:/Users/Sam Doe/known_hosts"'] : [arg])),
       'a new key goes to a file of its own, whose path ssh reads whole'
     )
+  })
+
+  test('a Node is taken only if it can take the types out, which one can be built without', () => {
+    const check = / -e "([^"]*)" module /.exec(sshArguments(ADDRESS, false).at(-1)!)![1]!
+    assert.equal(/['"\\!]/.test(check), false)
+    const without = "const m = require('node:module'); m.stripTypeScriptTypes = () => { throw new Error('ERR_NO_TYPESCRIPT') }; "
+    const status = (before: string) => spawnSync(process.execPath, ['-e', before + check, 'module'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: 'ignore' }).status
+    assert.deepEqual([status(''), status(without)], [0, 1])
   })
 
   test('the launcher reads the same in every login shell', () => {
@@ -561,11 +570,11 @@ describe('from "Connect" to the readings', () => {
   async function fleet(options: { settings?: Record<string, JsonValue>; offered?: boolean; mayKeep?: boolean } = {}) {
     const time = new FakeTime()
     const ssh = fakeSpawn()
-    const far = { paired: true, diag: true, plugin: false, cores: 8, platform: undefined as string | undefined }
+    const far = { paired: true, diag: true, plugin: false, cores: 8, platform: undefined as string | undefined, second: false }
     const cli = new FakeCli(time, (args) => {
       if (args[0] === 'environment') {
         const env = { id: 'env-a', name: 'Render Farm', runtimeId: 'rt-a', hostPlatform: far.platform, endpoints: [{ id: 'e', endpoint: 'ws://192.0.2.7:6768' }], preferredEndpointId: 'e' }
-        return okResult(envelope({ environments: far.paired ? [env] : [] }, { runtimeId: 'local' }))
+        return okResult(envelope({ environments: far.paired ? [env, ...(far.second ? [{ ...env, id: 'env-b', name: 'Render Farm 2', runtimeId: 'rt-b' }] : [])] : [] }, { runtimeId: 'local' }))
       }
       if (args[0] === 'diagnostics') return far.diag || !args.includes('--environment') ? okResult(diagnosticsFor({ collectedAt: time.now(), load1: 4, cores: far.cores })) : errorResult('unavailable', 'no answer')
       if (args[0] === 'plugin' && args[1] === 'list') return okResult(envelope({ plugins: far.plugin && args.includes('--environment') ? [{ pluginKey: 'local.fleet-monitor', status: 'running' }] : [] }))
@@ -723,6 +732,42 @@ describe('from "Connect" to the readings', () => {
     t.ssh.last().offer(OFFERED, KEY_LINE)
     await t.runWith(10_000)
     assert.equal((await t.machine()).ssh?.state, 'connected')
+  })
+
+  test('a Windows machine that has sent nothing yet: its key is compared with a command it has', async () => {
+    const t = await fleet()
+    t.far.platform = 'win32'
+    await t.run(60_000)
+    await t.connect(ADDRESS)
+    t.ssh.last().exit(255, OFFERED + UNKNOWN_KEY)
+    assert.equal((await t.machine()).host.platform, null)
+    assert.equal((await t.page()).ssh?.problem?.command, 'ssh-keygen -lf C:\\ProgramData\\ssh\\ssh_host_ed25519_key.pub')
+    await t.mounted.deactivate()
+  })
+
+  test('two machines connected at once: both addresses are kept', async () => {
+    const t = await fleet()
+    t.far.second = true
+    await t.run(60_000)
+    await Promise.all([t.connect(ADDRESS), t.connect('b.example', 'env-b')])
+    assert.deepEqual(await kept(t), { 'env-a': ADDRESS, 'env-b': 'b.example' })
+    await t.mounted.deactivate()
+  })
+
+  test('readings that stopped while memory was critical are not missed any more after Disconnect', async () => {
+    const t = await fleet()
+    t.far.platform = 'darwin'
+    await t.connect(ADDRESS)
+    await t.runWith(20_000, { platform: 'darwin', macMemory: macMemory({ total: 32 * GIB, pressure: 'critical', availablePercent: 4 }) })
+    t.ssh.last().exit(255)
+    await t.run(60_000)
+    const before = await t.machine()
+    assert.deepEqual([before.lost?.how, before.health.level], ['stale', 'critical'])
+    await t.connect('')
+    await t.run(2_000)
+    const after = await t.machine()
+    assert.deepEqual([after.lost ?? null, after.health.level], [null, 'ok'])
+    await t.mounted.deactivate()
   })
 
   test('closed by Disconnect, by a cleared setting, by unpairing and by stopping', async () => {

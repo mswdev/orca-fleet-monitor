@@ -71,8 +71,9 @@ export function sshArguments(address: string, windows: boolean, keyFile = ''): s
   return ['-T', ...options.flatMap((option) => ['-o', option]), '--', address, windows ? WINDOWS_LAUNCHER : LAUNCHER]
 }
 
-/** Run by whichever Node is tried: does it have what the program needs (Node 22.15, 23.5, 24)? */
-const CAN_RUN = 'process.exit(require(process.argv[1]).registerHooks?0:1)'
+/** Run by whichever Node is tried: does it have what the program needs (Node 22.15, 23.5, 24)? One
+ *  that was built without the part that takes types out, as Debian builds it, fails here. */
+const CAN_RUN = 'const m=require(process.argv[1]);m.stripTypeScriptTypes(String());process.exit(m.registerHooks?0:1)'
 const PROGRAM_FROM_STDIN = '--no-warnings --input-type=module -'
 
 /** Each place a Node may be, best first: the one Orca keeps there, one on the PATH or from

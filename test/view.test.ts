@@ -697,9 +697,12 @@ describe('reading a machine over SSH', () => {
     await settle()
     assert.equal(sent.length, 2)
 
-    const command = (offered: string, platform: 'linux' | 'win32') => $(page({ ...failed({ kind: 'host-key', key: offered }), host: { ...basic().host, platform } }).root, '[data-command]')?.textContent
-    assert.equal(command('ecdsa-sha2-nistp256 SHA256:x', 'win32'), 'ssh-keygen -lf C:\\ProgramData\\ssh\\ssh_host_ecdsa_key.pub')
-    assert.equal(command('ssh-rsa SHA256:x', 'linux'), 'ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub')
+    const command = (offered: string, windows?: boolean) => {
+      const m = failed({ kind: 'host-key', key: offered })
+      return $(page({ ...m, ssh: { ...m.ssh!, windows } }).root, '[data-command]')?.textContent
+    }
+    assert.equal(command('ecdsa-sha2-nistp256 SHA256:x', true), 'ssh-keygen -lf C:\\ProgramData\\ssh\\ssh_host_ecdsa_key.pub')
+    assert.equal(command('ssh-rsa SHA256:x'), 'ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub')
   })
 
   for (const [how, label] of [['connected', 'Disconnect'], ['offline', 'Stop using SSH'], ['connecting', 'Cancel'], ['failed', 'Cancel']] as const) {

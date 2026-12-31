@@ -303,7 +303,7 @@ const disk = (name, gb, freeGb, over) => ({ name, totalBytes: gb * 1e9, usedByte
 /** Each machine's disks in the 'disks' scene: a healthy one beside a Time Machine disk, which fills
  *  up on purpose; a critical one beside 4 TB at 95%, which is fine; and a busy one. */
 const DISKS = {
-  mbp: [disk('Macintosh HD', 994, 582, { main: true }), disk('Time Machine', 2_000, 6, { backup: true })],
+  mbp: [disk('Macintosh HD', 994, 582, { main: true }), disk('Time Machine', 2_000, 6, { unjudged: true })],
   studio: [disk('Macintosh HD', 2_000, 580, { main: true }), disk('Media', 4_000, 200), disk('Scratch', 1_000, 8.2)],
   mini: [disk('Macintosh HD', 494, 38, { main: true })]
 }

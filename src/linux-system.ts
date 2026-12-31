@@ -981,9 +981,11 @@ export class LinuxSystemReader {
     // One after the other, as every read of a driver's file here is: see `readSupply`.
     const nvidia = await this.readNvidia()
     const devices = [...(nvidia?.devices ?? [])]
+    // An old driver's figure with no GPU to it: a list of the others alone would hide it.
+    const unlisted = nvidia !== null && nvidia.percent !== null && devices.length === 0
     await this.readCards(devices)
     const percent = highest([nvidia?.percent ?? null, ...devices.map((d) => d.percent)])
-    if (percent !== null || devices.length > 0) this.gpu = { value: { percent, ...(devices.length > 0 ? { devices } : {}) }, at: this.mono() }
+    if (percent !== null || devices.length > 0) this.gpu = { value: { percent, ...(devices.length > 0 && !unlisted ? { devices } : {}) }, at: this.mono() }
     this.nvidiaTemp = { value: nvidia?.tempC ?? null, at: this.mono() }
   }
 

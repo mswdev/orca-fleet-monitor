@@ -38,30 +38,30 @@ export function diskLevel(usedBytes, totalBytes, windows = false) {
 /**
  * A machine's disks from its disk reading, each with its level, the main one first: every volume it
  * lists, after its own disk's figures where the list is without the main volume (it did not answer
- * in time, or a Fleet Monitor before 1.4 sent no list), which have no name. A Time Machine disk
- * (`backup`) fills up on purpose, so it is always `ok`. The percentage is rounded down: 100 is full.
+ * in time, or a Fleet Monitor before 1.4 sent no list), which have no name. One that is `unjudged`
+ * (src/model.ts) is always `ok`. The percentage is rounded down: 100 is full.
  * `platform` is the machine's own, whatever draws it: each disk says if it is Windows', for diskSize.
  */
 export function disksOf(disk, platform = null) {
   const windows = platform === 'win32'
   const list = disk?.volumes ?? []
   const own = !list.some((v) => v.main) && disk?.totalBytes > 0 && typeof disk.usedBytes === 'number'
-  return [...(own ? [{ name: null, totalBytes: disk.totalBytes, usedBytes: disk.usedBytes, main: true }] : []), ...list].slice(0, MAX_VOLUMES).map((v) => ({
+  return [...(own ? [{ name: null, totalBytes: disk.totalBytes, usedBytes: disk.usedBytes, main: true, unjudged: disk.unjudged }] : []), ...list].slice(0, MAX_VOLUMES).map((v) => ({
     name: v.name,
     totalBytes: v.totalBytes,
     usedBytes: v.usedBytes,
     freeBytes: v.totalBytes - v.usedBytes,
     usedPct: Math.floor((v.usedBytes * 100) / v.totalBytes),
-    level: v.backup ? 'ok' : diskLevel(v.usedBytes, v.totalBytes, windows),
+    level: v.unjudged ? 'ok' : diskLevel(v.usedBytes, v.totalBytes, windows),
     main: v.main === true,
-    backup: v.backup === true,
+    unjudged: v.unjudged === true,
     windows
   }))
 }
 
-/** The disk to name: the one at the highest level, then with the least free; a Time Machine disk
+/** The disk to name: the one at the highest level, then with the least free; one that is not judged
  *  only where there is no other. Null for none. */
 export function worstDisk(disks) {
-  const rank = (d) => (d.backup ? -1 : RANK.indexOf(d.level))
+  const rank = (d) => (d.unjudged ? -1 : RANK.indexOf(d.level))
   return disks.reduce((worst, d) => (worst === null || rank(d) > rank(worst) || (rank(d) === rank(worst) && d.freeBytes < worst.freeBytes) ? d : worst), null)
 }

@@ -72,9 +72,11 @@ export type NetReading = {
  *  disks; on Windows the PhysicalDisk counters' total. */
 /** One of a machine's local volumes: a mounted filesystem (a Mac's volumes, Linux's mounts) or a
  *  fixed drive (Windows), named as the machine shows it, with its size and what is used of it as
- *  `df` counts. `main` marks the one the machine runs from (DiskReading's own figures), `backup` a
- *  Mac's Time Machine disk, which fills up on purpose (1.7). */
-export type VolumeReading = { name: string; totalBytes: number; usedBytes: number; main?: boolean; backup?: boolean }
+ *  `df` counts. `main` marks the one the machine runs from (DiskReading's own figures), `unjudged` one
+ *  that is shown and is never at a level (1.7): a Mac's Time Machine disk, which fills up on
+ *  purpose, or one that may be; and a Mac's disk without Finder's word on what is available, which
+ *  counts what macOS would clear as used. */
+export type VolumeReading = { name: string; totalBytes: number; usedBytes: number; main?: boolean; unjudged?: boolean }
 
 export type DiskReading = {
   /** The volume's size, and what is used of it: size minus what is available to this user, as
@@ -83,6 +85,8 @@ export type DiskReading = {
    *  as `df` does in its percentage; on Windows the system drive. */
   totalBytes: number | null
   usedBytes: number | null
+  /** As a volume's. */
+  unjudged?: boolean
   /** How old the space figures are, in ms; they are read about once a minute. */
   spaceAgeMs?: number
   /** Bytes per second read and written, over the time since the previous traffic reading. */
@@ -595,6 +599,8 @@ export type SshView = {
   /** `off` also while the machine's own plugin reports, which always comes first. */
   state: 'off' | 'connecting' | 'connected' | 'failed'
   problem?: SshProblem
+  /** It is a Windows machine, as far as is known before it has sent anything. */
+  windows?: boolean
 }
 
 /** The person's thresholds, so a panel can colour each metric and core the way health is judged.

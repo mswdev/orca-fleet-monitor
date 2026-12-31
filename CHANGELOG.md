@@ -31,7 +31,7 @@ Every GPU, disk space, full readings over SSH, and pages you can arrange yoursel
 
 ### Updating
 
-Orca asks you to approve this update. Update Fleet Monitor on each machine you want to see separate GPUs from. Machines on older versions keep working as before.
+Orca asks you to approve this update. Update Fleet Monitor on each machine you want to see separate GPUs from, and on each Mac whose disks you want watched. Machines on older versions keep working.
 
 Thanks to [@WiserZhou](https://github.com/WiserZhou), [@GreatJambo](https://github.com/GreatJambo), [@pigeonstorm](https://github.com/pigeonstorm), [@weiwei02](https://github.com/weiwei02) and [@zhtguan](https://github.com/zhtguan), whose issues and pull requests shaped this release.
 

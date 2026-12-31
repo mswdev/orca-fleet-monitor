@@ -218,7 +218,7 @@ Fleet Monitor is a full-access (`trusted-worker`) plugin, so its worker runs as 
 | Where | Commands |
 | --- | --- |
 | Orca CLI | `environment list`, `host list`, `diagnostics memory`, `plugin list`, `plugin logs`, `status`, and `plugin open` when you click the status bar |
-| macOS | `vm_stat`, `sysctl`, `ps`, `top`, `netstat`, `route`, `ioreg`, `mount`, `pmset`, `osascript` |
+| macOS | `vm_stat`, `sysctl`, `ps`, `top`, `netstat`, `route`, `ioreg`, `mount`, `pmset`, `osascript`, `tmutil` |
 | Linux | `nvidia-smi` and `zfs list` where they apply. Everything else is read from `/proc`, `/sys` and `/etc/passwd` |
 | Windows | One PowerShell process that stays running, `qprocess`, `nvidia-smi`, and `taskkill` to end a call that timed out |
 | SSH | One `ssh` for each connected machine. There it runs `sh` or PowerShell to find Node.js, then the commands above for that system |
@@ -235,7 +235,7 @@ Everything another machine sends is treated as untrusted: it is cut to a fixed l
 - Windows gives a CPU's temperature only to administrators, so it shows the hottest thermal zone instead, which may be the motherboard's.
 - On a Mac and on Linux, a process's CPU is a share of one core. On Windows it is a share of the whole computer, as in Task Manager.
 - History is kept in memory and starts again when Orca or the plugin restarts.
-- Update Fleet Monitor on both machines to get the newest readings. Disks need 1.4, temperatures 1.5 and separate GPUs 1.7.
+- Update Fleet Monitor on both machines to get the newest readings. Disks need 1.4, temperatures 1.5 and separate GPUs 1.7. The disks of a Mac on an older version than 1.7 are shown but never flagged.
 
 ## Contributing
 

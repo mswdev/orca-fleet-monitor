@@ -69,9 +69,10 @@ type Wire = {
 type WireNet = { i: string; r?: number; t?: number; a?: number }
 /** `dk`: the main volume's size (`s`) and used bytes (`u`), with their age (`sa`, ms); bytes per
  *  second read (`r`) and written (`w`) over every disk, with their age (`ia`, ms); and (1.4) every
- *  local volume (`v`): [name, size, used, 1 for the main one, 2 for a Time Machine disk (1.7), else 0],
- *  the main one first. */
-type WireDisk = { s?: number; u?: number; sa?: number; r?: number; w?: number; ia?: number; v?: [string, number, number, 0 | 1 | 2][] }
+ *  local volume (`v`): [name, size, used, 1 for the main one else 0], the main one first. `j` 1, and
+ *  a last 1 in a volume (1.7): it can be judged by its figures. A Mac's without it cannot, as before
+ *  1.7 none could; other systems' always can. */
+type WireDisk = { s?: number; u?: number; j?: 1; sa?: number; r?: number; w?: number; ia?: number; v?: ([string, number, number, 0 | 1] | [string, number, number, 0 | 1, 1])[] }
 /** `gp`: the busiest GPU's utilisation % (`u`), absent where none gives one (1.7), and the age of
  *  every GPU figure (`a`, ms). */
 type WireGpu = { u?: number; a?: number }
@@ -107,13 +108,13 @@ function encodeVolumes(volumes: readonly VolumeReading[] | undefined): Pick<Wire
     if (v.length >= MAX_VOLUMES) break
     const name = clipText(vol.name, VOLUME_NAME_MAX)
     if (!name || !Number.isSafeInteger(vol.totalBytes) || !Number.isSafeInteger(vol.usedBytes)) continue
-    v.push([name, vol.totalBytes, vol.usedBytes, vol.main ? 1 : vol.backup ? 2 : 0])
+    v.push([name, vol.totalBytes, vol.usedBytes, vol.main ? 1 : 0, ...(vol.unjudged ? ([] as const) : ([1] as const))])
   }
   return v.length > 0 ? { v } : {}
 }
 
 /** `dk.v` back to volumes: names as text, bounded; a row out of shape is left out. */
-function decodeVolumes(raw: unknown): VolumeReading[] | null {
+function decodeVolumes(raw: unknown, mac: boolean): VolumeReading[] | null {
   const out: VolumeReading[] = []
   for (const row of firstEntries(raw, MAX_VOLUMES)) {
     if (!Array.isArray(row)) continue
@@ -121,7 +122,7 @@ function decodeVolumes(raw: unknown): VolumeReading[] | null {
     const total = within(row[1], 1, MAX_VOLUME_BYTES)
     const used = total === null ? null : within(row[2], 0, total)
     if (!name || total === null || used === null) continue
-    out.push({ name, totalBytes: total, usedBytes: used, ...(row[3] === 1 ? { main: true } : row[3] === 2 ? { backup: true } : {}) })
+    out.push({ name, totalBytes: total, usedBytes: used, ...(row[3] === 1 ? { main: true } : {}), ...(mac && row[4] !== 1 ? { unjudged: true } : {}) })
   }
   return out.length > 0 ? out : null
 }
@@ -189,6 +190,7 @@ function encodeSystem(system: MacSystem | null | undefined): WireSystem {
     const dk: WireDisk = {
       ...opt('s', disk.totalBytes),
       ...opt('u', disk.usedBytes),
+      ...(disk.usedBytes === null || disk.unjudged ? {} : { j: 1 as const }),
       ...opt('sa', disk.spaceAgeMs),
       ...opt('r', disk.readBytesPerSec),
       ...opt('w', disk.writeBytesPerSec),
@@ -276,11 +278,13 @@ function decodeSystem(w: Record<string, unknown>): MacSystem | null {
     const ioAge = ageOf(dk.ia)
     const read = within(dk.r, 0, MAX_RATE)
     const write = within(dk.w, 0, MAX_RATE)
-    const volumes = decodeVolumes(dk.v)
+    const mac = w.p === 'darwin'
+    const volumes = decodeVolumes(dk.v, mac)
     if (used !== null || read !== null || write !== null || volumes) {
       disk = {
         totalBytes: used === null ? null : total,
         usedBytes: used,
+        ...(used !== null && mac && dk.j !== 1 ? { unjudged: true } : {}),
         ...(used !== null && spaceAge !== undefined ? { spaceAgeMs: spaceAge } : {}),
         readBytesPerSec: read,
         writeBytesPerSec: write,

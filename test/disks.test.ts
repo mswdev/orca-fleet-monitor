@@ -60,7 +60,7 @@ describe('the level of a disk', () => {
     const worst = (...volumes: VolumeReading[]) => worstDisk(disksOf(diskOf(...volumes)))?.name
     assert.equal(worst(main(1_000, 45), vol('Media', 4_000, 20), vol('Small', 64, 40)), 'Media')
     assert.equal(worst(main(1_000, 500), vol('Media', 4_000, 200)), 'Media')
-    const backup = vol('Backups', 2_000, 3, { backup: true })
+    const backup = vol('Backups', 2_000, 3, { unjudged: true })
     assert.equal(worst(main(1_000, 500), backup), 'Macintosh HD')
     assert.equal(disksOf(diskOf(main(1_000, 500), backup))[1]!.level, 'ok')
     assert.equal(worstDisk([]), null)
@@ -203,6 +203,21 @@ describe('alerts', () => {
     // Taken out and put back while still full: the same disk, already told.
     assert.equal(both(5, main(500, 5)), null)
     assert.equal(both(9, main(500, 5), vol('Media', 2_000, 6)), null)
+  })
+
+  test('two disks with one name are two disks', () => {
+    const { at } = alerts()
+    const named = (first: number, second: number) => [main(500, 400), vol('NO NAME', 500, first), vol('NO NAME', 500, second)]
+    assert.equal(at(0, ...named(15, 300)), null)
+    assert.equal(at(3, ...named(15, 300))?.level, 'strained')
+    assert.equal(at(6, ...named(15, 5))?.body, 'NO NAME: 99% used, 5 GB free of 500 GB.')
+  })
+
+  test('one that is not judged for a while is a gap: already told, it is not told again', () => {
+    const { at } = alerts()
+    assert.ok(at(0, main(500, 5)))
+    for (const min of [3, 6]) assert.equal(at(min, { ...main(500, 1), unjudged: true }), null)
+    assert.equal(at(9, main(500, 5)), null)
   })
 
   test('however many disks come and go, one still full is not forgotten', () => {
@@ -351,10 +366,12 @@ describe('from the poller', () => {
     assert.deepEqual(sim.notices.slice(2).map((n) => n.id).sort(), ['env-mini', LOCAL_ID].sort())
   })
 
-  test('a machine on 1.6 is judged and alerted on as well', async () => {
-    const sim = fleet({ remote: minutely(() => 5), encode: v161.encodeBeacon as typeof encodeBeacon })
-    await sim.advance(70_000)
-    assert.equal(sim.state('env-mini').health.disk, 'critical')
-    assert.equal(sim.notices.length, 1)
+  test('a machine on 1.6 is judged and alerted on as well, but for a Mac, which counted as used what macOS clears by itself', async () => {
+    for (const [platform, level, alerts] of [['linux', 'critical', 1], ['darwin', 'ok', 0]] as const) {
+      const sim = fleet({ remote: minutely(() => 5), encode: v161.encodeBeacon as typeof encodeBeacon, platform })
+      await sim.advance(70_000)
+      const { health, system } = sim.state('env-mini')
+      assert.deepEqual([health.disk, sim.notices.length, system?.disk?.volumes?.length], [level, alerts, 1], platform)
+    }
   })
 })
