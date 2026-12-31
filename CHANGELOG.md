@@ -29,6 +29,10 @@ Every GPU, disk space, full readings over SSH, and pages you can arrange yoursel
 - Overview starts with what is wrong, then CPU, memory, disks and system details.
 - The panel's header counts the machines that are Strained or Critical.
 
+### Fixed
+
+- With four or more machines, the status bar item could stop updating and miss a warning.
+
 ### Updating
 
 Orca asks you to approve this update. Update Fleet Monitor on each machine you want to see separate GPUs from, and on each Mac whose disks you want watched. Machines on older versions keep working.

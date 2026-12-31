@@ -6,6 +6,10 @@ import type { MachineState } from './model.ts'
 import { joinReasons, t } from '../panel/i18n.mjs'
 
 export const STATUS_BAR_ID = 'fleet'
+/** The most characters Orca takes: with either one longer it refuses the update, and the item stays
+ *  as it was. */
+const TEXT_MAX = 64
+const TOOLTIP_MAX = 256
 
 export type StatusBarView = {
   text: string
@@ -76,6 +80,19 @@ function namedKey(m: MachineState): string {
   return memory === level ? 'status.namedMemory' : disk === level ? 'status.namedDisk' : 'status.named'
 }
 
+/** How much a machine needs attention: one that stopped answering, then by its level, then offline. */
+const attention = (m: MachineState): number => (m.lost ? rank('critical') + 1 : m.online ? rank(m.health.level) : 0.5)
+
+/** `lines` as far as they fit, and how many more there are ("+2"), then `note`. The first is always
+ *  there, cut short if it must be. */
+function tooltipOf(lines: readonly string[], note: string[]): string {
+  const text = (shown: readonly string[]): string => ['Fleet Monitor', ...shown, ...(shown.length < lines.length ? [`+${lines.length - shown.length}`] : []), ...note].join('\n')
+  let shown = lines
+  while (shown.length > 1 && text(shown).length > TOOLTIP_MAX) shown = shown.slice(0, -1)
+  const over = text(shown).length - TOOLTIP_MAX
+  return text(over > 0 ? shown.map((line) => clip(line, line.length - over)) : shown)
+}
+
 export function statusBarView(all: readonly MachineState[], options: StatusBarOptions = {}): StatusBarView {
   const machines = options.remotesPaused ? all.filter((m) => m.kind === 'local') : all
   const online = machines.filter((m) => m.online)
@@ -102,7 +119,7 @@ export function statusBarView(all: readonly MachineState[], options: StatusBarOp
     text += t(named ? 'status.moreOffline' : 'status.offline', { count: otherOffline })
     if (tone === 'neutral' || tone === 'accent') tone = 'warning'
   }
-  const lines = machines.map((m) => {
+  const lines = [...machines].sort((a, b) => attention(b) - attention(a)).map((m) => {
     const name = clip(m.name, 64)
     if (m.lost) {
       const now = m.online ? t('status.lineNow', { cpu: cpuText(m), mem: memoryText(m) }) : ''
@@ -112,6 +129,5 @@ export function statusBarView(all: readonly MachineState[], options: StatusBarOp
     return t('status.line', { name, level: levelText(m), cpu: cpuText(m), mem: memoryText(m) })
   })
   const paused = all.length > machines.length
-  if (paused) lines.push(t('status.paused'))
-  return { text, icon: 'gauge', tone, tooltip: clip(['Fleet Monitor', ...lines].join('\n'), 1_000) }
+  return { text: clip(text, TEXT_MAX), icon: 'gauge', tone, tooltip: tooltipOf(lines, paused ? [t('status.paused')] : []) }
 }
