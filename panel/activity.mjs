@@ -53,10 +53,10 @@
 // }
 import { chartSlot } from './chart-view.mjs'
 import { frameOf } from './charts.mjs'
-import { worstDisk } from './disks.mjs'
+import { diskSize, worstDisk } from './disks.mjs'
 import { h, s } from './dom.mjs'
 import { HISTORY_SLOTS, SLOT_MS, toProcessList } from './fleet-binding.mjs'
-import { diskSize, duration, size } from './format.mjs'
+import { duration, size } from './format.mjs'
 import { t } from './i18n.mjs'
 
 /** Rows drawn before "Show all N", and again after "Show fewer". */
@@ -447,9 +447,9 @@ export function fullRow(tag, key, { label = null, name, pct, used = null, space,
 }
 
 /** A disk's space: "582 GB free of 994 GB". */
-const diskSpace = (disk) => t('act.diskSpace', { free: diskSize(disk.freeBytes), total: diskSize(disk.totalBytes) })
+const diskSpace = (disk) => t('act.diskSpace', { free: diskSize(disk.freeBytes, disk.windows), total: diskSize(disk.totalBytes, disk.windows) })
 /** On a card, which has less room: "582 GB free". */
-const cardSpace = (disk) => t('act.diskFree', { free: diskSize(disk.freeBytes) })
+const cardSpace = (disk) => t('act.diskFree', { free: diskSize(disk.freeBytes, disk.windows) })
 /** A disk in one row, in the colour of its level: by its name, or for the machine's own where it sends
  *  none, "Startup disk". */
 const diskFacts = (disk) => ({ name: disk.name ?? t('act.startupDisk'), pct: disk.usedPct, used: t('view.used'), space: diskSpace(disk), tone: disk.level })

@@ -79,8 +79,8 @@ export type VolumeReading = { name: string; totalBytes: number; usedBytes: numbe
 export type DiskReading = {
   /** The volume's size, and what is used of it: size minus what is available to this user, as
    *  `df` counts available. On a Mac that is the APFS container (space macOS could purge is not
-   *  counted as available); on Linux `/`, where blocks reserved for root count as used; on Windows
-   *  the system drive. */
+   *  counted as available); on Linux `/`, whose size here leaves out the blocks reserved for root,
+   *  as `df` does in its percentage; on Windows the system drive. */
   totalBytes: number | null
   usedBytes: number | null
   /** How old the space figures are, in ms; they are read about once a minute. */

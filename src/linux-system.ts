@@ -5,8 +5,9 @@
 //             (/proc/net/route, or /proc/net/ipv6_route where there is no IPv4 default; about
 //             once a minute): bytes in and out per second from the interface's cumulative
 //             64-bit counters
-//   disk      `statfs` of `/` about once a minute (no file read): the volume's size, and used =
-//             size − available, as `df` counts available; /proc/diskstats about every 20 s:
+//   disk      `statfs` of `/` about once a minute (no file read): what is used of the volume and
+//             what is available, as in `df`, and the two together as its size (withoutReserve);
+//             /proc/diskstats about every 20 s:
 //             bytes read and written per second, summed over every whole physical disk (the
 //             devices listed in /sys/block, less those that only pass traffic on to another:
 //             loop, device mapper, md and the like, so traffic through LVM, LUKS or RAID is
@@ -62,6 +63,7 @@ import {
   type Held,
   type StatFs,
   type StatFsAsync,
+  type VolumeBlocks,
   type VolumePlace,
   VOLUME_DEADLINE_MS,
   VOLUME_READS_MAX
@@ -607,6 +609,10 @@ function isEntryName(name: string): boolean {
 
 // --- volumes -------------------------------------------------------------------------------
 
+/** A volume without the blocks it keeps for root (5% of an ext4 disk), which are neither used nor
+ *  available to a person: `df` leaves them out of its percentage too. */
+const withoutReserve = (s: VolumeBlocks | null): VolumeBlocks | null => s && { ...s, blocks: s.blocks - (s.bfree ?? s.bavail) + s.bavail }
+
 /** Filesystems that hold a person's files on a disk of this machine. Network (nfs, cifs), virtual
  *  (proc, tmpfs, overlay, squashfs of a snap) and FUSE ones are left out: statfs of a stale network
  *  mount can block. */
@@ -865,7 +871,7 @@ export class LinuxSystemReader {
     // A pool's space is the pool's, from zfs; with no answer from it, the pool is left out.
     const statfs: StatFsAsync = (path) => {
       const place = places.find((p) => p.path === path)
-      if (!place?.pool) return this.statfsVolume(path)
+      if (!place?.pool) return this.statfsVolume(path).then(withoutReserve)
       const size = sizes.get(place.pool)
       return Promise.resolve(size ? { bsize: 1, blocks: size.used + size.available, bavail: size.available } : null)
     }
@@ -1115,7 +1121,7 @@ export class LinuxSystemReader {
     for (const path of LINUX_SPACE_PATHS) {
       let space: { total: number; used: number } | null = null
       try {
-        space = diskSpaceOf(this.statfs(path))
+        space = diskSpaceOf(withoutReserve(this.statfs(path)))
       } catch {
         space = null
       }

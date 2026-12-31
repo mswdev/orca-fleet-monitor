@@ -9,12 +9,12 @@ import type { DiskReading, MacSystem, MachineState, VolumeReading } from '../src
 import { FleetPoller, LOCAL_ID } from '../src/poller.ts'
 import { readSettings } from '../src/settings.ts'
 import { statusBarView } from '../src/status-bar.ts'
-import { diskLevel, disksOf, worstDisk } from '../panel/disks.mjs'
-import { diskSize } from '../panel/format.mjs'
+import { diskLevel, diskSize, disksOf, worstDisk } from '../panel/disks.mjs'
 import * as v161 from './fixtures/beacon-1.6.1.ts'
 import { diagnosticsFor, envelope, FakeTime, flush, localSample, machineOf, okResult, timeoutResult } from './helpers.ts'
 
 const START = 1_800_000_000_000
+const GIB = 2 ** 30
 const KEY = 'example-owner.fleet-monitor'
 /** A volume of `gb` with `free` GB free. */
 const vol = (name: string, gb: number, free: number, over: Partial<VolumeReading> = {}): VolumeReading => ({ name, totalBytes: gb * 1e9, usedBytes: (gb - free) * 1e9, ...over })
@@ -66,15 +66,27 @@ describe('the level of a disk', () => {
     assert.equal(worstDisk([]), null)
   })
 
-  test('sizes as disks are sold', () => {
-    assert.deepEqual([8.24e9, 582e9, 99.96e9, 1.42e12, 2e12, 999.6e9, 0].map(diskSize), ['8.2 GB', '582 GB', '100 GB', '1.42 TB', '2 TB', '1 TB', '0 GB'])
+  test('sizes as the machine’s own system shows them: in 1000s, and in 1024s on Windows', () => {
+    assert.deepEqual([8.24e9, 582e9, 99.96e9, 1.42e12, 2e12, 999.6e9, 0].map((bytes) => diskSize(bytes)), ['8.2 GB', '582 GB', '100 GB', '1.42 TB', '2 TB', '1 TB', '0 GB'])
+    // As Explorer has them: 1 TB is sold as such and reads 931 GB, and what is not shown is left off.
+    assert.deepEqual([864e9, 1e12, 2e12, 107.3e9, 10.79 * GIB, 1_010 * GIB, 0].map((bytes) => diskSize(bytes, true)), ['804 GB', '931 GB', '1.81 TB', '99.9 GB', '10.7 GB', '0.98 TB', '0 GB'])
+  })
+
+  test('a level goes by the GB that is shown, so "10 GB free" is always "10 GB or less"', () => {
+    for (const platform of ['win32', 'darwin', 'linux']) {
+      for (let free = 9.5e9; free < 11.5e9; free += 0.013e9) {
+        const [disk] = disksOf({ totalBytes: 500e9, usedBytes: 500e9 - free }, platform)
+        const shown = diskSize(disk!.freeBytes, disk!.windows)
+        assert.equal(disk!.level, Number.parseFloat(shown) <= 10 ? 'critical' : 'strained', `${platform}: ${shown} free`)
+      }
+    }
   })
 })
 
 /** A paired machine whose beacon has `disk`. */
-function stateOf(disk: DiskReading | null, over: Partial<Parameters<typeof mergeMachine>[0]> = {}): MachineState {
+function stateOf(disk: DiskReading | null, over: Partial<Parameters<typeof mergeMachine>[0]> = {}, platform = 'darwin'): MachineState {
   const memory = { total: 16 * 2 ** 30, free: 10 * 2 ** 30 }
-  const latest = decodeBeacon(encodeBeacon(localSample({ memory, system: systemOf(disk) }), { run: 'r', seq: 1, intervalMs: 5_000 }))
+  const latest = decodeBeacon(encodeBeacon(localSample({ platform, memory, system: systemOf(disk) }), { run: 'r', seq: 1, intervalMs: 5_000 }))
   return mergeMachine({
     id: 'env-a', name: 'Build Box', kind: 'remote', now: 0, status: 'online', lastSeenAt: 0, latencyMs: 1, error: null,
     beacon: { latest, fresh: true, ageMs: 0, pluginKey: KEY, remotePlugin: 'running' },
@@ -94,6 +106,14 @@ describe('in the health of a machine', () => {
   test('a machine that sends only its main volume is judged by it', () => {
     const { health } = stateOf({ totalBytes: 500e9, usedBytes: 485e9, readBytesPerSec: null, writeBytesPerSec: null })
     assert.deepEqual(health.reasons, ['startup disk 97% used, 15 GB free'])
+  })
+
+  test('a Windows machine’s disk is judged and named in the GB Windows shows', () => {
+    const disk = diskOf(vol('C:', 1_000, 10.73, { main: true }))
+    const state = stateOf(disk, {}, 'win32')
+    assert.deepEqual([state.health.level, state.health.reasons], ['critical', ['disk C: 98% used, 9.9 GB free']])
+    assert.match(statusBarView([state]).tooltip, /disk C: 98% used, 9\.9 GB free/)
+    assert.deepEqual(stateOf(disk).health.reasons, ['disk C: 98% used, 10.7 GB free'], 'a Mac’s, for the same bytes')
   })
 
   test('no reading, an offline machine and the setting off: no disk in it', () => {
@@ -217,20 +237,20 @@ describe('alerts', () => {
 
 describe('from the poller', () => {
   /** This computer, and a paired machine whose Fleet Monitor writes a beacon every 5 s, on `encode`'s version. */
-  function fleet(options: { remote?: (t: number) => DiskReading | null; local?: (t: number) => DiskReading | null; hang?: () => boolean; encode?: typeof encodeBeacon }) {
+  function fleet(options: { remote?: (t: number) => DiskReading | null; local?: (t: number) => DiskReading | null; hang?: () => boolean; encode?: typeof encodeBeacon; platform?: string }) {
     const time = new FakeTime(START)
     const encode = options.encode ?? encodeBeacon
     const readings: DisksReading[] = []
     const notices: AlertNotice[] = []
     let alerts = new MemoryAlerts({ now: time.now, enabled: () => true, disksEnabled: () => true, health: () => DEFAULT_HEALTH, memoryRules: () => undefined })
-    const sample = (t: number, disk: DiskReading | null) => localSample({ t, platform: 'darwin', system: systemOf(disk) })
+    const sample = (t: number, disk: DiskReading | null, platform = 'darwin') => localSample({ t, platform, system: systemOf(disk) })
     const log = () => {
       const since = START - 10 * 60_000
       const total = Math.floor((time.now() - since) / 5_000)
       const lines = []
       for (let seq = Math.max(1, total - 199); seq <= total; seq += 1) {
         const t = since + seq * 5_000
-        lines.push({ ts: t + 2, level: 'info', line: encode(sample(t, options.remote!(t)), { run: 'run-a', seq, intervalMs: 5_000 })! })
+        lines.push({ ts: t + 2, level: 'info', line: encode(sample(t, options.remote!(t), options.platform), { run: 'run-a', seq, intervalMs: 5_000 })! })
       }
       return envelope({ pluginKey: KEY, lines, cursor: 'c:1' })
     }
@@ -297,6 +317,15 @@ describe('from the poller', () => {
     assert.equal(sim.notices.length, 0)
     await sim.advance(60_000)
     assert.deepEqual(sim.notices.map((n) => n.title), ['Mac mini: disk strained'])
+  })
+
+  test('a Windows machine’s alert, sent by a Mac, has its sizes as Windows shows them', async () => {
+    const sim = fleet({ remote: minutely(() => 5), local: minutely(() => 5), platform: 'win32' })
+    await sim.advance(70_000)
+    assert.deepEqual(Object.fromEntries(sim.notices.map((n) => [n.id, n.body])), {
+      [LOCAL_ID]: 'Macintosh HD: 99% used, 5 GB free of 500 GB.',
+      'env-mini': 'Macintosh HD: 99% used, 4.6 GB free of 465 GB.'
+    })
   })
 
   test('a machine that stops answering with a full disk: no alert, and none again when it is back', async () => {

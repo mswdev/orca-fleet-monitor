@@ -8,36 +8,32 @@ Every GPU, disk space, full readings over SSH, and pages you can arrange yoursel
 
 ### GPUs
 
-- Every GPU has its own section on a machine's Overview: its load over the last 30 minutes and, where it reports them, its memory, temperature, power and clock. This works on macOS, Linux and Windows. Before, a machine with several GPUs showed only the busiest one, without saying which. ([#17](https://github.com/mswdev/orca-fleet-monitor/pull/17), [#22](https://github.com/mswdev/orca-fleet-monitor/pull/22))
-- A new setting, **Show GPU on machine cards**, adds the busiest GPU to each card.
-- The GPU tile on Activity is gone, because Overview now has more.
+- Each GPU has its own section on a machine's Overview, on macOS, Linux and Windows. It has 30 minutes of history, plus memory, temperature, power and clock where the GPU reports them. Before, a machine with several GPUs showed only the busiest one.
+- To see the busiest GPU on the machine cards too, turn on **Show GPU on machine cards**.
 
 ### Disk space
 
-- Each card shows the disk that most needs attention, and Overview has a Disk section with up to eight. ([#21](https://github.com/mswdev/orca-fleet-monitor/issues/21))
-- A disk counts towards health, and sends a notification at Strained or Critical, only when it is both full and short of space: Critical is 95% used with 10 GB or less free. A Time Machine disk is never flagged.
-- A new setting, **Watch disk space**, turns this off.
+- Each card shows the disk that most needs attention, and Overview lists up to eight. ([#21](https://github.com/mswdev/orca-fleet-monitor/issues/21))
+- You get a notification when a disk is both nearly full and short of space, for example 95% used with 10 GB or less free. A large disk with plenty of room left does not set it off.
+- **Watch disk space** turns all of this off.
 
 ### SSH
 
-- A paired machine that cannot run plugins, such as Orca's headless server, can now have full readings. Open its page, then **Get full readings from this machine**, and press **Connect**. ([#18](https://github.com/mswdev/orca-fleet-monitor/issues/18))
-- It uses this computer's own SSH settings, keys and agent, and never asks for a password. The other machine needs Node.js 22.15 or later, which Orca's headless server brings. Nothing is installed there.
-- A machine this computer does not know shows its key first and connects only when you press **Trust and connect**. A key that has changed is refused.
+- Machines that cannot run plugins, such as Orca's headless server, can now have full readings. Open the machine's page, choose **Get full readings from this machine** and press **Connect**. ([#18](https://github.com/mswdev/orca-fleet-monitor/issues/18))
+- It uses your own SSH settings and keys, and never asks for a password. The other machine needs Node.js 22.15 or later, which Orca's headless server brings.
+- The first time, you see the machine's key and decide whether to trust it. If a known key changes, Fleet Monitor does not connect.
 
 ### Layout
 
-- Sections on Overview and Activity can be folded and dragged into your own order, by mouse, touch or keyboard. Both are remembered on that computer for every machine.
-- Overview now starts with what is wrong, then CPU, memory, disks and the system facts.
-- The main header counts the machines that are Strained or Critical.
-- With the keyboard, the focused item no longer hides behind the header.
+- Fold any section on Overview or Activity, or drag it to a new place. Your layout is remembered.
+- Overview starts with what is wrong, then CPU, memory, disks and system details.
+- The panel's header counts the machines that are Strained or Critical.
 
 ### Updating
 
-Update Fleet Monitor on each machine you want separate GPUs from, and on the computer that shows them. Machines on older versions keep working and show what they did before.
+Orca asks you to approve this update. Update Fleet Monitor on each machine you want to see separate GPUs from. Machines on older versions keep working as before.
 
-Thanks to [@WiserZhou](https://github.com/WiserZhou), [@GreatJambo](https://github.com/GreatJambo), [@pigeonstorm](https://github.com/pigeonstorm), [@weiwei02](https://github.com/weiwei02) and [@zhtguan](https://github.com/zhtguan), whose issues and pull requests this release is built on.
-
-1,069 tests.
+Thanks to [@WiserZhou](https://github.com/WiserZhou), [@GreatJambo](https://github.com/GreatJambo), [@pigeonstorm](https://github.com/pigeonstorm), [@weiwei02](https://github.com/weiwei02) and [@zhtguan](https://github.com/zhtguan), whose issues and pull requests shaped this release.
 
 ## 1.6.1
 

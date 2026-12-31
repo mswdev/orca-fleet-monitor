@@ -18,8 +18,7 @@ import { oneLine } from './bounds.ts'
 import { diskName, gbText, memoryReasons, rank, type HealthSettings, type MemoryRules } from './health.ts'
 import { SYSTEM_MAX_AGE } from './mac-system.ts'
 import type { HealthLevel, LostReading, MachineState } from './model.ts'
-import type { Disk } from '../panel/disks.mjs'
-import { diskSize } from '../panel/format.mjs'
+import { diskSize, type Disk } from '../panel/disks.mjs'
 import { joinReasons, t } from '../panel/i18n.mjs'
 
 /** Readings in a row at strained before it alerts. */
@@ -210,7 +209,7 @@ export class MemoryAlerts {
     for (const { run, level } of due) run.alerted = level
     const level = due.some((d) => d.level === 'critical') ? 'critical' : 'strained'
     track.sent.push({ at: now, kind: level })
-    const body = due.map(({ disk: d }) => t('alert.sentence', { text: t('alert.disk', { name: diskName(d) || t('act.startupDisk'), pct: d.usedPct, free: diskSize(d.freeBytes), total: diskSize(d.totalBytes) }) }))
+    const body = due.map(({ disk: d }) => t('alert.sentence', { text: t('alert.disk', { name: diskName(d) || t('act.startupDisk'), pct: d.usedPct, free: diskSize(d.freeBytes, d.windows), total: diskSize(d.totalBytes, d.windows) }) }))
     return {
       id: reading.id,
       name: reading.name,

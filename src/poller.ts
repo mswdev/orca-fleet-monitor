@@ -989,7 +989,7 @@ export class FleetPoller {
       const at = offset === null ? now : Math.min(now, r.t - offset)
       const reading = this.beaconReading(slot, r, at)
       if (reading) this.deps.onMemoryReading?.(reading)
-      this.disksReading(slot, r.system, at)
+      this.disksReading(slot, r.system, r.platform, at)
     }
   }
 
@@ -1005,8 +1005,8 @@ export class FleetPoller {
   }
 
   /** The disks one sample or beacon has, if any. */
-  private disksReading(slot: Slot, system: MacSystem | null | undefined, at: number): void {
-    const disks = disksOf(system?.disk)
+  private disksReading(slot: Slot, system: MacSystem | null | undefined, platform: string | null, at: number): void {
+    const disks = disksOf(system?.disk, platform)
     if (disks.length > 0) this.deps.onDisksReading?.({ id: slot.id, name: slot.name, at, disks })
   }
 
@@ -1286,7 +1286,7 @@ export class FleetPoller {
       // diagnostics read: judgeBeacons, diagReading).
       if (slot.kind === 'local') {
         this.localReading(slot, now)
-        this.disksReading(slot, slot.state.system, now)
+        this.disksReading(slot, slot.state.system, slot.state.host.platform, now)
       }
     }
     if (!wasWatched && slot.watch) this.hurryAlertFeed(slot, now)

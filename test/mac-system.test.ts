@@ -158,6 +158,7 @@ describe('parsers', () => {
 
   test('disk space: the container size, and used = size − available', () => {
     assert.deepEqual(diskSpaceOf({ bsize: 4096, blocks: 1_000, bavail: 400 }), { total: 4_096_000, used: 2_457_600 })
+    assert.deepEqual(diskSpaceOf({ bsize: 4096, blocks: 1_000, bfree: 450, bavail: 400 }), { total: 4_096_000, used: 2_457_600 }, 'only Linux keeps some back')
     assert.equal(diskSpaceOf({ bsize: 4096, blocks: 1_000, bavail: 2_000 }), null)
     assert.equal(diskSpaceOf({ bsize: 0, blocks: 1_000, bavail: 1 }), null)
     assert.equal(diskSpaceOf({ bsize: 4096, blocks: -1, bavail: 0 }), null)

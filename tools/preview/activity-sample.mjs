@@ -3,8 +3,7 @@
 // memory, and each machine's process list) and with 1.7 (each GPU), in the worker's shapes
 // (src/model.ts). Nothing here is a real machine, person, process argument or path. Lists come
 // without command lines, as the worker sends them.
-import { disksOf, worstDisk } from '../../panel/disks.mjs'
-import { diskSize } from '../../panel/format.mjs'
+import { diskSize, disksOf, worstDisk } from '../../panel/disks.mjs'
 import { sampleSnapshot } from './sample-fleet.mjs'
 
 const MIN = 60_000

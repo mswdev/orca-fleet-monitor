@@ -148,7 +148,7 @@ Orca's headless server does not load plugins yet, so Fleet Monitor cannot be ins
 2. Open its page, then **Get full readings from this machine**.
 3. Check the address and press **Connect**.
 
-It uses this computer's `ssh` with your own settings and keys. Fleet Monitor never asks for a password. If your key has a passphrase, add it to your ssh agent first with `ssh-add`.
+It uses this computer's `ssh` with your own settings and keys. A name from your `~/.ssh/config` works as the address too. Fleet Monitor never asks for a password. If your key has a passphrase, add it to your ssh agent first with `ssh-add`.
 
 The first time you connect to a machine this computer does not know, the page shows its key and the command to check it with. The key is saved only when you press **Trust and connect**. If a known key changes, Fleet Monitor refuses to connect.
 
@@ -230,7 +230,7 @@ Everything another machine sends is treated as untrusted: it is cut to a fixed l
 ## Limits
 
 - Fleet Monitor needs the Orca desktop app, version 1.4.248 or later. It is not made for Orca in a web browser.
-- It is built and tested on macOS. Linux and Windows are tested automatically with every change and have been checked on fewer real machines. SSH has been tested with Orca's headless server in Linux containers and with a Mac, and not yet with a Windows machine at the other end.
+- It is built and tested on macOS. Linux and Windows are tested automatically with every change and have been checked on fewer real machines.
 - Some readings are a Mac's only: swap, the system's pressure level, P-cores and E-cores apart, and energy impact.
 - Windows gives a CPU's temperature only to administrators, so it shows the hottest thermal zone instead, which may be the motherboard's.
 - On a Mac and on Linux, a process's CPU is a share of one core. On Windows it is a share of the whole computer, as in Task Manager.

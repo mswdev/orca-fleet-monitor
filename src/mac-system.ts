@@ -586,13 +586,15 @@ export function parsePmset(text: unknown): BatteryReading | null {
   return { present: true, percent: percent <= 100 ? percent : null, state, source, minutesRemaining: minutes }
 }
 
-/** What `fs.statfs` gives, or null when it cannot read the volume. */
-export type StatFs = (path: string) => { bsize: number; blocks: number; bavail: number } | null
+/** What `fs.statfs` gives, or null when it cannot read the volume: its size, what is free, and what
+ *  of that is available to a person, in blocks. */
+export type VolumeBlocks = { bsize: number; blocks: number; bfree?: number; bavail: number }
+export type StatFs = (path: string) => VolumeBlocks | null
 
 export const realStatfs: StatFs = (path) => {
   try {
     const s = statfsSync(path)
-    return { bsize: Number(s.bsize), blocks: Number(s.blocks), bavail: Number(s.bavail) }
+    return { bsize: Number(s.bsize), blocks: Number(s.blocks), bfree: Number(s.bfree), bavail: Number(s.bavail) }
   } catch {
     return null
   }
@@ -603,7 +605,7 @@ export const realStatfs: StatFs = (path) => {
 export const SPACE_PATHS = ['/System/Volumes/Data', '/'] as const
 
 /** The container's size and what is used of it, or null for figures out of shape. */
-export function diskSpaceOf(s: { bsize: number; blocks: number; bavail: number } | null): { total: number; used: number } | null {
+export function diskSpaceOf(s: VolumeBlocks | null): { total: number; used: number } | null {
   if (!s) return null
   const { bsize, blocks, bavail } = s
   if (![bsize, blocks, bavail].every((n) => Number.isSafeInteger(n) && n >= 0) || bsize === 0 || blocks === 0 || bavail > blocks) return null
@@ -647,7 +649,7 @@ export { MAX_VOLUMES }
 export const VOLUME_NAME_MAX = 40
 
 /** One volume's reading from its statfs figures, or null for figures out of shape. */
-export function volumeOf(name: string, s: { bsize: number; blocks: number; bavail: number } | null, main = false): VolumeReading | null {
+export function volumeOf(name: string, s: VolumeBlocks | null, main = false): VolumeReading | null {
   const space = diskSpaceOf(s)
   if (!space || !name) return null
   return { name: name.slice(0, VOLUME_NAME_MAX), totalBytes: space.total, usedBytes: space.used, ...(main ? { main: true } : {}) }
@@ -657,12 +659,12 @@ export function volumeOf(name: string, s: { bsize: number; blocks: number; bavai
  *  it is (whose space `zfs list` gives); on a Mac, whether it is a Time Machine disk. */
 export type VolumePlace = { path: string; name: string; main?: boolean; pool?: string; backup?: boolean }
 /** statfs that does not hold the worker while a disk answers (fs.promises.statfs). */
-export type StatFsAsync = (path: string) => Promise<{ bsize: number; blocks: number; bavail: number } | null>
+export type StatFsAsync = (path: string) => Promise<VolumeBlocks | null>
 
 export const realStatfsAsync: StatFsAsync = async (path) => {
   try {
     const s = await statfsAsync(path)
-    return { bsize: Number(s.bsize), blocks: Number(s.blocks), bavail: Number(s.bavail) }
+    return { bsize: Number(s.bsize), blocks: Number(s.blocks), bfree: Number(s.bfree), bavail: Number(s.bavail) }
   } catch {
     return null
   }

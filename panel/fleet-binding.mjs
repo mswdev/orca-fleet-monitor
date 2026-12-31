@@ -1044,7 +1044,7 @@ function systemOf(m, history, now) {
           ioAgeSec: ageSecOf(disk.ioAgeMs),
           read: seriesOf(history, 'dr', now),
           write: seriesOf(history, 'dw', now),
-          volumes: disksOf({ totalBytes: total, usedBytes: used === null ? null : Math.min(used, total), volumes: volumesOf(disk.volumes) })
+          volumes: disksOf({ totalBytes: total, usedBytes: used === null ? null : Math.min(used, total), volumes: volumesOf(disk.volumes) }, m.host?.platform)
         }
       : null,
     gpu: devices.length > 0 ? { pct: highest(devices.map((d) => d.pct)), ageSec: ageSecOf(gpu.ageMs), rule: null, ...seriesOf(busiestGpu(history), 'gpu', now), devices } : null,

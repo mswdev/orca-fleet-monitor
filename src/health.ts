@@ -2,8 +2,7 @@
 // disks (whose rule is panel/disks.mjs's, shared with the panel).
 import { oneLine } from './bounds.ts'
 import type { Health, HealthLevel, HealthThresholds, MachineState, MacMemory } from './model.ts'
-import type { Disk } from '../panel/disks.mjs'
-import { diskSize } from '../panel/format.mjs'
+import { diskSize, type Disk } from '../panel/disks.mjs'
 import { t } from '../panel/i18n.mjs'
 
 export const HEALTH_ORDER: readonly HealthLevel[] = ['ok', 'busy', 'strained', 'critical']
@@ -186,7 +185,7 @@ export function assessHealth(
   const disk = input.disk ?? null
   if (disk) {
     const name = diskName(disk)
-    parts.push({ level: disk.level, reason: disk.level === 'ok' ? '' : t(name ? 'reason.disk' : 'reason.startupDisk', { name, pct: disk.usedPct, free: diskSize(disk.freeBytes) }) })
+    parts.push({ level: disk.level, reason: disk.level === 'ok' ? '' : t(name ? 'reason.disk' : 'reason.startupDisk', { name, pct: disk.usedPct, free: diskSize(disk.freeBytes, disk.windows) }) })
   }
   if (parts.length === 0) {
     return { level: 'unknown', reasons: ['no data yet'], cpu, memory }

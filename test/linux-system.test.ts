@@ -1059,6 +1059,19 @@ describe('a Linux that does not behave', () => {
     assert.equal(reader.snapshot()?.battery, null)
   })
 
+  test('disk space as `df` has it: what is kept for root is neither used nor free', async () => {
+    // A new ext4 disk: `df -h` says size 1007G, used 2.6G, available 954G.
+    const blocks = (gib: number): number => Math.round((gib * 2 ** 30) / 4096)
+    const statfs = () => ({ bsize: 4096, blocks: blocks(1_007), bfree: blocks(1_007) - blocks(2.6), bavail: blocks(954) })
+    const reader = new LinuxSystemReader({ readFile: async (path) => (path === '/proc/self/mounts' ? '/dev/sda1 / ext4 rw 0 0' : null), readDir: async () => null, mono: () => 0, statfs, platform: 'linux' })
+    await reader.refresh()
+    const disk = reader.snapshot()!.disk!
+    const used = 4096 * blocks(2.6)
+    assert.deepEqual([disk.totalBytes, disk.usedBytes], [used + 4096 * blocks(954), used])
+    assert.deepEqual(disk.volumes, [{ name: '/', totalBytes: disk.totalBytes, usedBytes: used, main: true }])
+    assert.ok((used / disk.totalBytes!) * 100 < 1, 'not 5%')
+  })
+
   test('disk space is the real disk where / is a small image that is always full', () => {
     const GIB = 2 ** 30
     const at = (volumes: Record<string, { bsize: number; blocks: number; bavail: number } | null>) => {

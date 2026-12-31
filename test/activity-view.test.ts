@@ -381,6 +381,28 @@ describe('which disk is which', () => {
     assert.match($(disk, '.fm-tile')!.getAttribute('aria-label') ?? '', /^Disk Macintosh HD: 41% used, 582 GB free of 994 GB/)
   })
 
+  test('sizes are the machine’s own, whichever computer draws them: a PC on a Mac, and a Mac on a PC', async () => {
+    const pc = { host: { ...base().host, platform: 'win32' } }
+    const system = { ...SYSTEM, disk: { ...SYSTEM.disk, totalBytes: 1e12, usedBytes: 136e9, volumes: [{ name: 'C:', totalBytes: 1e12, usedBytes: 136e9, main: true }] } }
+    for (const [mine, theirs, here, there] of [
+      [{}, pc, '864 GB free of 1 TB', '804 GB free of 931 GB'],
+      [pc, {}, '804 GB free of 931 GB', '864 GB free of 1 TB']
+    ] as const) {
+      const v = mount(viewOf([local({ system, ...mine }), studio({ system, ...theirs })], { diskSpace: true }))
+      for (const [id, expected] of [['local', here], ['env-studio', there]] as const) {
+        const card = $(v.root, `[data-id="${id}"]`)!
+        assert.equal(text($(card, '.fm-vol-space')!), expected.split(' of ')[0])
+        assert.ok(card.getAttribute('aria-label')!.includes(expected.split(' of ')[0]!))
+      }
+      v.handle.show('env-studio')
+      assert.equal(text($(v.root, '[data-key="disks"] .fm-vol-space')!), there)
+      await activity(v, 'env-studio')
+      const disk = $(v.root, '[data-key="disk"]')!
+      assert.equal(text($(disk, '.fm-tile .fm-sub')!), there)
+      assert.ok($(disk, '.fm-tile')!.getAttribute('aria-label')!.includes(there))
+    }
+  })
+
   test('several: Disks across the page after the small ones, a row per volume, each in the colour of its level', async () => {
     const v = mount(viewOf([withVolumes([...volumes, { name: 'Scratch', totalBytes: 1e12, usedBytes: 0.985e12 }])]))
     await activity(v, 'local')

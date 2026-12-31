@@ -254,7 +254,7 @@ export function mergeMachine(input: MergeInput): MachineState {
   if (system) state.system = system
   state.processes = processAvailability(input, fresh)
   if (input.ssh) state.ssh = input.ssh
-  const disk = input.diskSpace === false ? null : worstDisk(disksOf(system?.disk))
+  const disk = input.diskSpace === false ? null : worstDisk(disksOf(system?.disk, state.host.platform))
   state.health = assessHealth({ online, cpu, memory, disk }, input.health, input.memoryRules)
   const lost = input.kind === 'remote' ? (input.lost ?? null) : null
   if (lost) {
