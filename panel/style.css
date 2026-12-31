@@ -103,6 +103,11 @@ body {
   margin: 0;
   background: var(--fm-bg);
 }
+/* Whatever takes the focus is seen whole, with its outline: below the header (view.mjs measures it)
+ * and above the panel's foot. */
+html {
+  scroll-padding: calc(var(--fm-top, 0px) + 6px) 0 6px;
+}
 
 .fm,
 .fm *,
@@ -126,7 +131,8 @@ body {
 .fm button {
   font: inherit;
 }
-.fm button:focus-visible {
+.fm button:focus-visible,
+.fm-access:focus-visible {
   outline: 2px solid var(--fm-ring);
   outline-offset: 2px;
 }
@@ -252,6 +258,15 @@ body {
   font-size: 11px;
   color: var(--fm-muted-fg);
 }
+/* Two facts: the second goes on a line of its own where there is no room beside the first. */
+.fm-top-text .fm-summary {
+  white-space: normal;
+}
+.fm-elevated {
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--fm-level);
+}
 .fm-icon-btn {
   flex: none;
   display: inline-flex;
@@ -316,18 +331,25 @@ body {
 .fm-card:hover {
   border-color: var(--fm-muted-fg);
 }
-/* A card is dragged to a new place (reorder.mjs): the grid is the cards' offset parent, so their
- * places are measured from it, and no card in it anchors the page's scroll (a card changing place
- * would scroll the page). The lifted card follows the pointer above the others, and below the
- * sticky header. A finger's long press lifts it rather than calling up the system's menu. */
-.fm-grid {
+/* A card, or a section of a machine's page by its heading's line, is dragged to a new place
+ * (reorder.mjs): the grid is the cards' offset parent, so their places are measured from it, and no
+ * card in it anchors the page's scroll (a card changing place would scroll the page). The lifted
+ * card follows the pointer above the others, and below the sticky header. A finger's long press
+ * lifts it rather than calling up the system's menu. */
+.fm-grid,
+.fm-sections {
   position: relative;
   overflow-anchor: none;
 }
-.fm-grid .fm-card {
+[data-grip] {
   -webkit-touch-callout: none;
 }
-.fm-card[data-dragging] {
+.fm-section-head[data-grip] {
+  cursor: grab;
+  -webkit-user-select: none;
+  user-select: none;
+}
+[data-dragging] {
   position: relative;
   z-index: 1;
   border-color: var(--fm-muted-fg);
@@ -335,7 +357,7 @@ body {
   scale: 1.02;
 }
 .fm[data-reordering],
-.fm[data-reordering] .fm-card {
+.fm[data-reordering] :is([data-grip], .fm-fold) {
   cursor: grabbing;
   -webkit-user-select: none;
   user-select: none;
@@ -475,14 +497,51 @@ body {
   flex-direction: column;
   gap: 4px;
 }
+/* With the GPU there are three: label, figure, words and sparkline each in a row they share, the
+ * words under the figure, so the figures stand on one line however the text above or below wraps. */
+.fm-metrics--three {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(80px, 1fr));
+}
+.fm-metrics--three > .fm-metric {
+  display: grid;
+  grid-row: span 4;
+  grid-template: subgrid / minmax(0, 1fr);
+  row-gap: 4px;
+}
+.fm-metrics--three .fm-metric-row {
+  display: contents;
+}
+.fm-metrics--three .fm-sub {
+  grid-row: 3;
+}
+.fm-metrics--three .fm-spark-box {
+  grid-row: 4;
+}
+/* On a card with room for two side by side, the GPU has the next line to itself. */
+.fm-card:has(> .fm-metrics--three) {
+  container-type: inline-size;
+}
+@container (max-width: 263px) {
+  .fm-metrics--three > :last-child {
+    grid-column: 1 / -1;
+  }
+}
 .fm-metric-label {
   font-size: 11px;
   color: var(--fm-muted-fg);
 }
 /* macOS memory pressure when it is not normal: one quiet word beside the memory label; it wraps
  * under the label rather than push a narrow panel sideways. */
+.fm-metric > .fm-metric-label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 6px;
+  /* The figures beside each other stay level where only one label wraps. */
+  margin-bottom: auto;
+}
 .fm-pressure {
-  margin-left: 6px;
   font-size: 10px;
   font-weight: 600;
   white-space: normal;
@@ -720,9 +779,13 @@ body {
   gap: 8px;
   min-width: 0;
 }
+/* Under the header, in line with the machine's name. */
 .fm-reasons {
-  color: var(--fm-level, var(--fm-muted-fg));
+  margin: 0 0 10px 32px;
+  font-size: 11px;
   font-weight: 500;
+  color: var(--fm-level, var(--fm-muted-fg));
+  overflow-wrap: anywhere;
 }
 .fm-detail-name {
   min-width: 0;
@@ -734,10 +797,51 @@ body {
   font-weight: 600;
 }
 .fm-sections {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
-  gap: 10px;
-  align-items: start;
+  display: flow-root;
+}
+.fm-sections > * {
+  clear: both;
+  margin: 0 0 10px;
+}
+/* With room for two columns, the sections that need only one go left and right in turn, each right
+ * under the last on its side, so a short one leaves no hole beside a tall one. Floats: one is never
+ * placed higher than the one before it, so in any order the page is seen as it is tabbed through and
+ * read aloud. */
+@media (min-width: 600px) {
+  .fm-lane {
+    width: calc(50% - 5px);
+  }
+  .fm-sections > .fm-lane:nth-child(odd of .fm-lane) {
+    float: left;
+    clear: left;
+  }
+  /* Right after CPU, Memory with no rows of its own (Linux, or folded) ends above CPU's cores: a few
+   * disks after it fit there. */
+  .fm-sections > .fm-lane:nth-child(even of .fm-lane),
+  .fm-lane:nth-child(odd of .fm-lane):has(.fm-cores) + [data-move='memory']:not(:has(.fm-mem-facts)) + .fm-short {
+    float: right;
+    clear: right;
+  }
+}
+/* Activity's small sections share a row, as many as fit; the rest go across the page. */
+.fm-sections--rows {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 10px;
+}
+.fm-sections--rows > * {
+  flex: 1 1 100%;
+}
+.fm-sections--rows > .fm-small {
+  flex-basis: 144px;
+}
+.fm-sections--rows > .is-folded {
+  align-self: flex-start;
+}
+/* The disks' traffic goes under their title where a very narrow panel has no room beside it. */
+.fm-sections--rows > :not(.fm-small) > .fm-section-head {
+  flex-wrap: wrap;
+  row-gap: 2px;
 }
 .fm-section {
   display: flex;
@@ -764,6 +868,64 @@ body {
   justify-content: space-between;
   gap: 8px;
 }
+/* A section's heading folds it. Folded, it is the whole of the section: its name, then the level it
+ * is at and its main figure on the right. */
+.fm-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -4px -6px;
+  padding: 4px 6px;
+  text-align: left;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.fm-fold .fm-chevron {
+  width: 12px;
+  height: 12px;
+  color: var(--fm-muted-fg);
+}
+/* A title gives way to nothing beside it, and wraps only where it is wider than the whole line. */
+.fm-section-head h2 {
+  flex: none;
+  max-width: 100%;
+}
+.is-folded h2 {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.is-folded .fm-fold {
+  width: calc(100% + 12px);
+}
+/* It wraps only where a very narrow panel has no room for all of it. */
+.fm-fold-line {
+  flex: 1 1 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 2px 8px;
+  min-width: 0;
+}
+.fm-fold-line > * {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-fold-line > .fm-version-old {
+  text-align: right;
+  white-space: normal;
+}
+.fm-fold-figure {
+  font-family: var(--fm-mono);
+  color: var(--fm-tone-text);
+}
 .fm-reading {
   display: flex;
   flex-wrap: wrap;
@@ -777,8 +939,10 @@ body {
 .fm-chart {
   min-width: 0;
 }
-/* A peak label at the top of the plot rises above it: room for it under a note's last line. */
-.fm-note + .fm-chart {
+/* A peak label at the top of the plot rises above it: room for it under a note's last line, and
+ * under a GPU's figure, as a GPU at work is often at its top. */
+.fm-note + .fm-chart,
+.fm-gpu .fm-chart {
   margin-top: 8px;
 }
 /* With bands, their threshold figures sit in a gutter on the right. */
@@ -878,7 +1042,6 @@ body {
   bottom: 100%;
   left: 50%;
   margin-bottom: 3px;
-  transform: translateX(-50%);
   white-space: nowrap;
   font-family: var(--fm-mono);
   font-size: 9px;
@@ -1091,13 +1254,15 @@ body {
   border-radius: 2px;
 }
 
-/* Basic tier: install Fleet Monitor there */
-.fm-install {
-  grid-column: 1 / -1;
+/* Full readings from a basic machine: what can be done, and how an SSH connection stands */
+.fm-access {
   background: var(--fm-muted);
   border-radius: var(--fm-radius);
 }
-.fm-install-toggle {
+.fm-access--problem {
+  border: 1px solid color-mix(in srgb, var(--fm-health-critical) 55%, var(--fm-border));
+}
+.fm-access-toggle {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1111,18 +1276,41 @@ body {
   border-radius: var(--fm-radius);
   cursor: pointer;
 }
-.fm-install-toggle:hover {
+.fm-access-toggle:hover {
   background: var(--fm-accent);
 }
-.fm-install-text {
-  flex: 1 1 auto;
+.fm-access-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 5px 6px 5px 12px;
+  font-size: 12px;
+  color: var(--fm-muted-fg);
+}
+.fm-access-text {
+  flex: 1 1 120px;
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Several lines keep clear of the row's edges; one leaves the height to the button. */
+.fm-access-head .fm-access-text {
+  padding-block: 4px;
+}
+/* In line with the words above it. */
+.fm-access-head .fm-ssh-error {
+  padding: 0 6px 5px 26px;
+}
+/* With something to do about it below. */
+.fm-access-head:not(:last-child) .fm-access-text {
+  font-weight: 600;
+  color: var(--fm-fg);
 }
 .fm-chevron {
   flex: none;
   transition: transform 120ms ease;
 }
-.is-open .fm-chevron {
+[aria-expanded='true'] > .fm-chevron {
   transform: rotate(90deg);
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1130,7 +1318,7 @@ body {
     transition: none;
   }
 }
-.fm-install-body {
+.fm-access-body {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1139,8 +1327,27 @@ body {
   font-size: 12px;
   color: var(--fm-muted-fg);
 }
-.fm-install-body p {
+/* Two choices, side by side where there is room. */
+.fm-access-toggle + .fm-access-body:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  gap: 14px 20px;
+}
+.fm-access-toggle + .fm-access-body > * {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.fm-access-body h2 {
   margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fm-fg);
+}
+.fm-access-body p {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 .fm-command {
   display: flex;
@@ -1178,10 +1385,44 @@ body {
   cursor: pointer;
 }
 
+/* The address field takes the room left beside its button. */
+.fm-access-head .fm-btn,
+.fm-ssh-form .fm-btn {
+  margin-left: auto;
+}
+.fm-ssh-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+.fm-ssh-form label {
+  flex: 1 1 150px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+/* A key to compare, and to select. */
+.fm-ssh-form code {
+  flex: 1 1 200px;
+  align-self: center;
+  min-width: 0;
+  font-family: var(--fm-mono);
+  font-size: 11px;
+  color: var(--fm-fg);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.fm-ssh-error {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--fm-fg);
+}
+
 /* Offline */
 .fm-offline,
 .fm-message {
-  grid-column: 1 / -1;
   align-items: flex-start;
 }
 .fm-offline-row {
@@ -1256,10 +1497,32 @@ body {
   color: var(--fm-muted-fg);
   overflow-wrap: anywhere;
 }
-/* What a Mac's RAM in use is made of, under its chart. */
+/* A fact with a button: SSH, which can be ended. */
+.fm-fact .fm-btn {
+  height: 24px;
+  margin: 2px 0 2px 8px;
+  font-size: 11px;
+}
+/* Under a chart: what a Mac's RAM in use is made of, or what a GPU reports besides its use. */
 .fm-mem-facts {
   padding-top: 10px;
   border-top: 1px solid var(--fm-border);
+}
+/* A GPU: its name goes whole under its title where the two do not fit side by side, and what it
+ * reports besides its use is under its chart, its memory first. */
+.fm-gpu .fm-section-head {
+  flex-wrap: wrap;
+}
+.fm-gpu .fm-section-head .fm-sub {
+  white-space: normal;
+}
+.fm-gpu-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fm-gpu-facts .fm-vol-label {
+  color: var(--fm-muted-fg);
 }
 .fm-pressure-value[data-health='strained'],
 .fm-pressure-value[data-health='critical'] {
@@ -1287,7 +1550,6 @@ body {
   color: var(--fm-card-fg);
 }
 .fm-lost {
-  grid-column: 1 / -1;
   border-color: var(--fm-level);
   overflow-wrap: anywhere;
 }
@@ -1352,8 +1614,8 @@ body {
   color: var(--fm-muted-fg);
 }
 
-/* === 1.2: the Overview | Activity control, the memory line, the tiles, the Processes card and the
- * search and sort controls (fm-seg, fm-suggest, fm-tiles, fm-procs). The
+/* === 1.2: the Overview | Activity control, the memory line, the Activity tab's sections and their
+ * search and sort controls (fm-seg, fm-suggest, fm-tile, fm-procs). The
  * panel is the whole frame, so widths are media queries: under 300 px is "narrow", 520 px and up
  * is "wide". No new colours: everything uses the --fm-* tokens above. */
 
@@ -1405,14 +1667,16 @@ body {
 /* --- fm-procs: its head and toolbar (fm-proc-bar: fm-search and fm-sort) ----------------------- */
 
 /* "Processes" and how many, then the toolbar: on its own line, or beside them on a wide panel. */
-.fm-proc-top {
+.fm-section-top {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 10px 8px;
 }
-.fm-proc-top > .fm-sub {
-  margin-left: auto;
+.fm-section-top > .fm-section-head {
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  row-gap: 2px;
 }
 .fm-proc-bar {
   flex: 1 1 100%;
@@ -1434,12 +1698,13 @@ body {
   left: 8px;
   pointer-events: none;
 }
-.fm-search-input {
+.fm-search-input,
+.fm-ssh-input {
   width: 100%;
   min-width: 0;
   height: 28px;
   margin: 0;
-  padding: 0 28px 0 30px;
+  padding: 0 10px;
   font: inherit;
   font-size: 12px;
   color: var(--fm-fg);
@@ -1449,7 +1714,11 @@ body {
   -webkit-appearance: none;
   appearance: none;
 }
-.fm-search-input::placeholder {
+.fm-search-input {
+  padding: 0 28px 0 30px;
+}
+.fm-search-input::placeholder,
+.fm-ssh-input::placeholder {
   color: var(--fm-muted-fg);
   opacity: 1;
 }
@@ -1458,7 +1727,8 @@ body {
   -webkit-appearance: none;
   display: none;
 }
-.fm-search-input:focus-visible {
+.fm-search-input:focus-visible,
+.fm-ssh-input:focus-visible {
   outline: 2px solid var(--fm-ring);
   outline-offset: 1px;
 }
@@ -1511,9 +1781,6 @@ body {
 
 /* --- fm-procs: the list ------------------------------------------------------------------------ */
 
-.fm-procs-card {
-  grid-column: 1 / -1;
-}
 .fm-proc-list {
   display: flex;
   flex-direction: column;
@@ -1747,21 +2014,32 @@ body {
   color: var(--fm-card-fg);
 }
 
-/* --- fm-tiles ---------------------------------------------------------------------------------- */
+/* --- fm-tile: what Activity's small sections hold ---------------------------------------------- */
 
-.fm-tiles {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(128px, 100%), 1fr));
-  gap: 14px 16px;
+/* The figure, then a line under it: never cut, it uses some of the side padding before it wraps. */
+.fm-small {
+  gap: 4px;
+}
+.fm-tile :is(.fm-metric-row, .fm-tile-cap) {
+  margin-right: -6px;
+}
+/* Folded, its figure goes under its title where there is no room beside it: never cut. */
+.fm-small.is-folded .fm-fold {
+  flex-wrap: wrap;
+}
+.fm-small .fm-fold-line {
+  flex-basis: auto;
+}
+.fm-small > .fm-section-head > .fm-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .fm-tile {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  min-width: 0;
 }
-/* The figure, then one line under it: a tile is the same height at every width. */
 .fm-tile .fm-metric-row {
   flex-direction: column;
   flex-wrap: nowrap;
@@ -1770,8 +2048,7 @@ body {
 }
 .fm-tile .fm-sub {
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
 }
 .fm-unit--sp {
   margin-left: 3px;
@@ -1785,32 +2062,6 @@ body {
 .fm-big .fm-dir {
   margin-right: 4px;
   color: var(--fm-tone);
-}
-/* The volume a Disk tile is about, after its label. */
-.fm-vol-name {
-  min-width: 0;
-  margin-left: 0.35em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.fm-tile .fm-metric-label {
-  display: flex;
-  min-width: 0;
-  white-space: nowrap;
-}
-/* Several volumes: one tile across the card, a row per volume. */
-.fm-tile--wide {
-  grid-column: 1 / -1;
-}
-.fm-disks {
-  gap: 8px;
-}
-.fm-disks-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
 }
 .fm-vols {
   display: flex;
@@ -1826,13 +2077,16 @@ body {
   gap: 4px;
   min-width: 0;
 }
+/* Where the name would be left with too little room, the space goes under it. */
 .fm-vol-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   column-gap: 10px;
 }
 .fm-vol-label {
+  flex: 1 0 80px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1844,9 +2098,11 @@ body {
   font-weight: 600;
   color: var(--fm-tone-text);
 }
-.fm-vol-space {
+.fm-vol-space,
+.fm-used {
   font-family: var(--fm-mono);
   font-size: 11px;
+  font-weight: 400;
   white-space: nowrap;
   color: var(--fm-muted-fg);
 }
@@ -1859,16 +2115,13 @@ body {
   flex-direction: column;
   justify-content: center;
   gap: 6px;
-  height: 28px;
+  min-height: 28px;
   margin-top: 2px;
 }
 .fm-tile-slot .fm-ws-bar > span {
   background: var(--fm-tone);
 }
 .fm-tile-cap {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-family: var(--fm-mono);
   font-size: 10px;
   line-height: 1.2;
@@ -1885,6 +2138,33 @@ body {
 /* Narrow: one number per row (the one the list is sorted by; CPU when sorted by name), and the
  * sort control is its icon. */
 @media (max-width: 299px) {
+  /* The machine's name has a line to itself, its tag too where they do not fit on one. */
+  .fm-top--detail {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    row-gap: 2px;
+  }
+  .fm-back {
+    grid-row: span 2;
+  }
+  .fm-detail-id {
+    display: contents;
+  }
+  .fm-detail-name-row {
+    grid-column: 2 / -1;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+  }
+  .fm-detail-name {
+    max-width: calc(100% - 16px);
+  }
+  .fm-top--detail .fm-summary {
+    grid-column: 2;
+  }
+  .fm-seg {
+    grid-column: 1 / -1;
+    margin-top: 4px;
+  }
   .fm-proc-head,
   .fm-proc-row,
   .fm-proc-skel-row {
@@ -1935,12 +2215,13 @@ body {
     order: 1;
     margin-left: 4px;
   }
-  .fm-proc-top {
+  .fm-section-top {
     align-items: center;
   }
-  .fm-proc-top > .fm-sub {
-    margin-left: 0;
-    margin-right: auto;
+  .fm-section-top > .fm-section-head {
+    flex-basis: 0;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
   }
   .fm-proc-bar {
     flex: 0 1 320px;

@@ -6,6 +6,10 @@ import type { MachineState } from './model.ts'
 import { joinReasons, t } from '../panel/i18n.mjs'
 
 export const STATUS_BAR_ID = 'fleet'
+/** The most characters Orca takes: with either one longer it refuses the update, and the item stays
+ *  as it was. */
+const TEXT_MAX = 64
+const TOOLTIP_MAX = 256
 
 export type StatusBarView = {
   text: string
@@ -68,11 +72,25 @@ function levelText(m: MachineState): string {
   return why.length > 0 ? t('status.levelWhy', { level, why: joinReasons(why) }) : level
 }
 
-/** Whether memory alone sets the machine's level, so the status bar says what is wrong. */
-function memoryCause(m: MachineState): boolean {
-  const { level, cpu, memory } = m.health
-  if (level === 'unknown' || memory !== level) return false
-  return !(cpu !== null && rank(cpu) >= rank(level))
+/** How the status bar names the machine: with what is wrong, where memory or a disk alone sets its
+ *  level. */
+function namedKey(m: MachineState): string {
+  const { level, cpu, memory, disk } = m.health
+  if (cpu === level || (memory === level && disk === level)) return 'status.named'
+  return memory === level ? 'status.namedMemory' : disk === level ? 'status.namedDisk' : 'status.named'
+}
+
+/** How much a machine needs attention: by its level, a lost one before others at the same; then offline. */
+const attention = (m: MachineState): number => (m.lost ? rank(lostLevel(m.lost)) + 0.5 : m.online ? rank(m.health.level) : 0.5)
+
+/** `lines` as far as they fit, and how many more there are ("+2"), then `note`. The first is always
+ *  there, cut short if it must be. */
+function tooltipOf(lines: readonly string[], note: string[]): string {
+  const text = (shown: readonly string[]): string => ['Fleet Monitor', ...shown, ...(shown.length < lines.length ? [`+${lines.length - shown.length}`] : []), ...note].join('\n')
+  let shown = lines
+  while (shown.length > 1 && text(shown).length > TOOLTIP_MAX) shown = shown.slice(0, -1)
+  const over = text(shown).length - TOOLTIP_MAX
+  return text(over > 0 ? shown.map((line) => clip(line, line.length - over)) : shown)
 }
 
 export function statusBarView(all: readonly MachineState[], options: StatusBarOptions = {}): StatusBarView {
@@ -85,12 +103,16 @@ export function statusBarView(all: readonly MachineState[], options: StatusBarOp
   let text: string
   let tone: StatusBarView['tone']
   let named: MachineState | null = null
+  /** The one the text is about: the tooltip starts with it. */
+  let first: MachineState | null = null
   if (lost && (!worst || worst.lost || rank(lostLevel(lost.lost!)) >= rank(level))) {
     named = lost
+    first = lost
     text = t('status.named', { name: clip(lost.name, 24), what: lostWords(lost) })
     tone = 'danger'
   } else if (worst && rank(level) > rank('ok')) {
-    text = t(memoryCause(worst) ? 'status.namedMemory' : 'status.named', { name: clip(worst.name, 24), what: t(`level.${level}`) })
+    first = worst
+    text = t(namedKey(worst), { name: clip(worst.name, 24), what: t(`level.${level}`) })
     tone = level === 'critical' ? 'danger' : level === 'strained' ? 'warning' : 'accent'
   } else {
     text = t('status.allOk', { count: online.length })
@@ -101,7 +123,7 @@ export function statusBarView(all: readonly MachineState[], options: StatusBarOp
     text += t(named ? 'status.moreOffline' : 'status.offline', { count: otherOffline })
     if (tone === 'neutral' || tone === 'accent') tone = 'warning'
   }
-  const lines = machines.map((m) => {
+  const lines = [...machines].sort((a, b) => Number(b === first) - Number(a === first) || attention(b) - attention(a)).map((m) => {
     const name = clip(m.name, 64)
     if (m.lost) {
       const now = m.online ? t('status.lineNow', { cpu: cpuText(m), mem: memoryText(m) }) : ''
@@ -111,6 +133,5 @@ export function statusBarView(all: readonly MachineState[], options: StatusBarOp
     return t('status.line', { name, level: levelText(m), cpu: cpuText(m), mem: memoryText(m) })
   })
   const paused = all.length > machines.length
-  if (paused) lines.push(t('status.paused'))
-  return { text, icon: 'gauge', tone, tooltip: clip(['Fleet Monitor', ...lines].join('\n'), 1_000) }
+  return { text: clip(text, TEXT_MAX), icon: 'gauge', tone, tooltip: tooltipOf(lines, paused ? [t('status.paused')] : []) }
 }

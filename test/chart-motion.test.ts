@@ -6,7 +6,7 @@ import { chartSlot, createCharts, MOVE_MS, RISE_MS } from '../panel/chart-view.m
 import { frameOf } from '../panel/charts.mjs'
 import type { FleetReadyView, FleetView } from '../panel/fleet-binding.mjs'
 import { COUNT_MS } from '../panel/motion.mjs'
-import { tilesSection } from '../panel/activity.mjs'
+import { networkPart } from '../panel/activity.mjs'
 import { mountFleetView } from '../panel/view.mjs'
 import { DEFAULT_HEALTH } from '../src/health.ts'
 import type { MachineView } from '../src/model.ts'
@@ -280,10 +280,10 @@ describe('what the review found', () => {
     assert.equal($(v.root, '[data-key="chart:cpu"] .fm-peak')!.style.getPropertyValue('border-color'), 'var(--fm-health-strained)')
   })
 
-  test('a network tile with only upload history names its upload peak, and moves', () => {
+  test('a network section with only upload history names its upload peak, and moves', () => {
     const up = { points: [{ key: 1, t: NOW - 90_000, v: 2e6, lo: 2e6, hi: 2e6 }], live: { t: NOW - 1_000, v: 1e6 }, count: 4 }
-    const tiles = tilesSection({ network: { down: null, up: 1e6, downTrend: null, upTrend: up, downPeak: null, upPeak: 2e6, now: NOW }, disk: null, gpu: null, battery: null })!
-    dom.root.append(tiles as unknown as FakeElement)
+    const network = networkPart({ down: null, up: 1e6, downTrend: null, upTrend: up, downPeak: null, upPeak: 2e6, now: NOW })
+    dom.root.append(network.body() as unknown as FakeElement)
     assert.equal($(dom.root, 'svg.fm-spark') ?? null, null, 'drawn by the chart layer, not yet synced')
     const frames: (() => void)[] = []
     const charts = createCharts({ frame: (fn) => frames.push(fn), clock: () => 0, motion: () => true })
@@ -402,6 +402,7 @@ describe('bands and colours follow what health judges', () => {
     // The highest reading is the one before the newest: 91.7, ten seconds before the window's end.
     assert.equal(peak.textContent, 'peak 92')
     assert.equal(peak.style.getPropertyValue('left'), '99.44%')
+    assert.equal($(v.root, '[data-key="chart:cpu"] .fm-peak-label')!.style.getPropertyValue('transform'), 'translateX(-99.44%)', 'at an end of the plot, its figure stays inside')
   })
 })
 
@@ -433,8 +434,8 @@ describe('rows that change place slide there', () => {
       assert.deepEqual(
         slides.filter((x) => x.key?.startsWith('ws:')),
         [
-          { key: 'ws:w-b', from: 'translateY(30px)' },
-          { key: 'ws:w-a', from: 'translateY(-30px)' }
+          { key: 'ws:w-a', from: 'translateY(-30px)' },
+          { key: 'ws:w-b', from: 'translateY(30px)' }
         ]
       )
     } finally {

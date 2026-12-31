@@ -72,16 +72,21 @@ export type NetReading = {
  *  disks; on Windows the PhysicalDisk counters' total. */
 /** One of a machine's local volumes: a mounted filesystem (a Mac's volumes, Linux's mounts) or a
  *  fixed drive (Windows), named as the machine shows it, with its size and what is used of it as
- *  `df` counts. `main` marks the one the machine runs from (DiskReading's own figures). */
-export type VolumeReading = { name: string; totalBytes: number; usedBytes: number; main?: boolean }
+ *  `df` counts. `main` marks the one the machine runs from (DiskReading's own figures), `unjudged` one
+ *  that is shown and is never at a level (1.7): a Mac's Time Machine disk, which fills up on
+ *  purpose, or one that may be; and a Mac's disk without Finder's word on what is available, which
+ *  counts what macOS would clear as used. */
+export type VolumeReading = { name: string; totalBytes: number; usedBytes: number; main?: boolean; unjudged?: boolean }
 
 export type DiskReading = {
   /** The volume's size, and what is used of it: size minus what is available to this user, as
    *  `df` counts available. On a Mac that is the APFS container (space macOS could purge is not
-   *  counted as available); on Linux `/`, where blocks reserved for root count as used; on Windows
-   *  the system drive. */
+   *  counted as available); on Linux `/`, whose size here leaves out the blocks reserved for root,
+   *  as `df` does in its percentage; on Windows the system drive. */
   totalBytes: number | null
   usedBytes: number | null
+  /** As a volume's. */
+  unjudged?: boolean
   /** How old the space figures are, in ms; they are read about once a minute. */
   spaceAgeMs?: number
   /** Bytes per second read and written, over the time since the previous traffic reading. */
@@ -94,11 +99,34 @@ export type DiskReading = {
   volumes?: VolumeReading[]
 }
 
-/** The busiest GPU's utilisation. A Mac: `ioreg`'s "Device Utilization %" (Apple silicon and most
- *  Intel GPUs). Linux: the driver's `gpu_busy_percent` (AMD) or `nvidia-smi`; Intel reports none.
- *  Windows: its busiest engine, from the "GPU Engine" counters, as Task Manager shows one figure. */
+/** One GPU (1.7). Everything but `id` is null where the machine does not give it, and a panel shows
+ *  nothing for it: never 0. */
+export type GpuDevice = {
+  /** The same for as long as the machine is up, and no other GPU's in it (isGpuId): its PCI
+   *  address on Linux, its adapter LUID on Windows, its I/O Registry id on a Mac. */
+  id: string
+  name: string | null
+  percent: number | null
+  /** Its own memory. An Apple silicon GPU has none: `memUsedBytes` is what it uses of the Mac's,
+   *  and there is no total. */
+  memUsedBytes: number | null
+  memTotalBytes: number | null
+  tempC: number | null
+  powerW: number | null
+  powerLimitW: number | null
+  clockMhz: number | null
+  cores: number | null
+}
+
+/** GPU utilisation: `percent` is the busiest GPU's, null where none says how busy it is. A Mac:
+ *  `ioreg`'s "Device Utilization %" (Apple silicon and most Intel GPUs). Linux: the driver's
+ *  `gpu_busy_percent` (AMD) or `nvidia-smi`; Intel reports none. Windows: its busiest engine, from
+ *  the "GPU Engine" counters, as Task Manager shows one figure. */
 export type GpuReading = {
-  percent: number
+  percent: number | null
+  /** Each GPU (1.7), at most MAX_GPUS; absent from an older Fleet Monitor's beacon, and where
+   *  only the machine's one figure is known. */
+  devices?: GpuDevice[]
   /** How old it is, in ms; it is read about every 30 s. */
   ageMs?: number
 }
@@ -377,9 +405,12 @@ export type HistoryPoint = {
   /** A Mac's disk bytes per second read and written (1.2). */
   dr?: number | null
   dw?: number | null
-  /** A Mac's GPU utilisation %, and its battery charge % (1.2). */
+  /** The machine's one GPU figure (1.2), where it does not say which GPU is which; and its battery
+   *  charge % (1.2). */
   gpu?: number | null
   bat?: number | null
+  /** Each GPU's utilisation %, by its id (1.7). */
+  gpus?: Record<string, number>
   /** `cpu` is an estimate from the load average (a basic-tier machine), never judged. */
   cpuEst?: boolean
 }
@@ -398,6 +429,8 @@ export type HistoryColumns = {
   /** 1 where `cpu` is an estimate from the load average, else null; present only when some point
    *  is one, so a panel can leave estimates out of a measured CPU chart. */
   ce?: (1 | null)[]
+  /** Each GPU's utilisation, by its id (1.7). */
+  gpus?: Record<string, (number | null)[]>
 } & { [K in ExtraHistoryKey]?: (number | null)[] }
 
 export type HealthThresholds = { busy: number; strained: number; critical: number }
@@ -408,6 +441,9 @@ export type Health = {
   reasons: string[]
   cpu: HealthLevel | null
   memory: HealthLevel | null
+  /** The worst disk's (panel/disks.mjs); absent where the machine reports none, or with the disk
+   *  space setting off. */
+  disk?: HealthLevel
 }
 
 export type BeaconState = {
@@ -423,6 +459,8 @@ export type BeaconState = {
    *  no beacon, one that could not give its version, or a worker older than 1.4 relaying it. This
    *  computer's is the panel's own (CliInfo.version). */
   version?: string | null
+  /** Set when it came over SSH (src/ssh.ts): no Fleet Monitor is installed for it there. */
+  overSsh?: true
 }
 
 export type MachineState = {
@@ -496,6 +534,8 @@ export type MachineState = {
   system?: MacSystem | null
   /** Whether `fleet.processes` has a list for this machine, and what kind. */
   processes?: ProcessAvailability
+  /** Reading a paired machine over SSH; absent where that cannot be offered. */
+  ssh?: SshView
   updatedAt: number
   /** Set by the panel bridge on a machine it sent without its per-core values and workspaces, to
    *  fit Orca's size caps; a panel keeps the ones it already holds for it. */
@@ -540,6 +580,29 @@ export type CliInfo = {
   pluginKey?: string
 }
 
+/** Why a machine cannot be read over SSH (src/ssh.ts). `detail` is ssh's own last line. */
+export type SshProblem =
+  | { kind: 'no-ssh' | 'key-changed' | 'sign-in' | 'no-node' | 'dropped' }
+  /** A key this computer does not know, as "ssh-ed25519 SHA256:…"; empty when `ssh` did not name it. */
+  | { kind: 'host-key'; key: string }
+  | { kind: 'unreachable' | 'other'; detail: string }
+  /** The address leads to another machine: what that one reports, and what Orca does. */
+  | { kind: 'mismatch'; figure: 'platform'; there: string; orca: string }
+  | { kind: 'mismatch'; figure: 'cores' | 'memory'; there: number; orca: number }
+
+/** Reading a paired machine over SSH: turned on by the person, on the machine's own page. */
+export type SshView = {
+  /** The address saved for it; null while it is not turned on. */
+  address: string | null
+  /** What to offer in the address field until then; empty when nothing likely is known. */
+  suggested: string
+  /** `off` also while the machine's own plugin reports, which always comes first. */
+  state: 'off' | 'connecting' | 'connected' | 'failed'
+  problem?: SshProblem
+  /** It is a Windows machine, as far as is known before it has sent anything. */
+  windows?: boolean
+}
+
 /** The person's thresholds, so a panel can colour each metric and core the way health is judged.
  *  `ramUsedBusy`: RAM in use (a Mac's own reading) at which it counts as busy; a panel that is not
  *  sent it (an older worker) takes the default. */
@@ -558,6 +621,10 @@ export type FleetSnapshot = {
   fahrenheit: boolean
   /** The overview's "Star on GitHub" link (the person's setting). */
   starLink: boolean
+  /** A GPU line on the machine cards (the person's setting). */
+  gpuOnCards: boolean
+  /** Disks on the cards and on a machine's page (the person's setting). */
+  diskSpace: boolean
   /** Rises whenever history older than a post's recent window changes (a back-fill). */
   historyRev: number
   /** Random id of this worker run; `seq` starts again when it changes. */
@@ -585,6 +652,10 @@ export type FleetUpdate = {
   fahrenheit: boolean
   /** The overview's "Star on GitHub" link (the person's setting). */
   starLink: boolean
+  /** A GPU line on the machine cards (the person's setting). */
+  gpuOnCards: boolean
+  /** Disks on the cards and on a machine's page (the person's setting). */
+  diskSpace: boolean
   /** A different value from the panel's snapshot means older history changed: re-fetch. */
   historyRev: number
   /** A different run from the panel's snapshot means the worker restarted: re-fetch. */

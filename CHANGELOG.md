@@ -2,6 +2,43 @@
 
 Each release's notes. Releases before 1.4.0 have theirs on the [releases page](https://github.com/mswdev/orca-fleet-monitor/releases).
 
+## 1.7.0
+
+Every GPU, disk space, full readings over SSH, and pages you can arrange yourself.
+
+### GPUs
+
+- Each GPU has its own section on a machine's Overview, on macOS, Linux and Windows. It has 30 minutes of history, plus memory, temperature, power and clock where the GPU reports them. Before, a machine with several GPUs showed only the busiest one.
+- To see the busiest GPU on the machine cards too, turn on **Show GPU on machine cards**.
+
+### Disk space
+
+- Each card shows the disk that most needs attention, and Overview lists up to eight. ([#21](https://github.com/mswdev/orca-fleet-monitor/issues/21))
+- You get a notification when a disk is both nearly full and short of space, for example 95% used with 10 GB or less free. A large disk with plenty of room left does not set it off.
+- **Watch disk space** turns all of this off.
+
+### SSH
+
+- Machines that cannot run plugins, such as Orca's headless server, can now have full readings. Open the machine's page, choose **Get full readings from this machine** and press **Connect**. ([#18](https://github.com/mswdev/orca-fleet-monitor/issues/18))
+- It uses your own SSH settings and keys, and never asks for a password. The other machine needs Node.js 22.15 or later, which Orca's headless server brings.
+- The first time, you see the machine's key and decide whether to trust it. If a known key changes, Fleet Monitor does not connect.
+
+### Layout
+
+- Fold any section on Overview or Activity, or drag it to a new place. Your layout is remembered.
+- Overview starts with what is wrong, then CPU, memory, disks and system details.
+- The panel's header counts the machines that are Strained or Critical.
+
+### Fixed
+
+- With four or more machines, the status bar item could stop updating and miss a warning.
+
+### Updating
+
+Orca asks you to approve this update. Update Fleet Monitor on each machine you want to see separate GPUs from, and on each Mac whose disks you want watched. Machines on older versions keep working.
+
+Thanks to [@WiserZhou](https://github.com/WiserZhou), [@GreatJambo](https://github.com/GreatJambo), [@pigeonstorm](https://github.com/pigeonstorm), [@weiwei02](https://github.com/weiwei02) and [@zhtguan](https://github.com/zhtguan), whose issues and pull requests shaped this release.
+
 ## 1.6.1
 
 Fleet Monitor in every language Orca comes in.

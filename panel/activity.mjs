@@ -1,6 +1,6 @@
-// What 1.2 adds to a machine's detail: the Overview | Activity control, the Activity tab (one card
-// of tiles for network, disk, GPU and battery, then the Processes card) and, on Overview, one line
-// in the Memory card naming the process that uses the most memory while memory is short.
+// What 1.2 adds to a machine's detail: the Overview | Activity control, what the Activity tab's
+// sections hold (network, disk, battery and processes; view.mjs draws the sections) and, on Overview,
+// one line in the Memory card naming the process that uses the most memory while memory is short.
 //
 // Everything here draws from one plain view-model, made by toActivityModel() and nothing else:
 // that function is the only code that reads the binding's shapes (a MachineModel from toFleet(),
@@ -13,18 +13,17 @@
 // ActivityModel = {
 //   tabs: boolean                  // Overview | Activity is shown (the machine has activity to show)
 //   notice: string | null          // one fm-notice under Overview's sections (Fleet Monitor there is too old)
-//   tiles: {                       // each null when the machine does not report it: no tile is drawn
+//   tiles: {                       // each null when the machine does not report it: no section is drawn
 //     network: { down: number | null, up: number | null,             // bytes per second, now
 //                downTrend: Trend | null, upTrend: Trend | null,     // fleet-binding.mjs trendOf
 //                downPeak: number | null, upPeak: number | null,     // the window's highest readings
 //                now: number } | null                                // the worker's clock
-//     disk: { usedBytes: number | null, totalBytes: number | null, readBps: number | null, writeBps: number | null,
-//             volumes: { name, usedBytes, totalBytes, pct, main }[] } | null   // every local volume, main first
-//     gpu: { pct: number, peak: number | null, avg: number | null, trend: Trend | null, now: number } | null
+//     disk: { readBps: number | null, writeBps: number | null,
+//             volumes: Disk[] } | null                           // every local disk, main first (disks.mjs)
 //     battery: { pct: number, state: 'charging' | 'discharging' | 'charged' | 'not-charging',
 //                minutes: number | null, watts: number | null } | null
 //   }
-//   processes: ProcessesModel | null   // null: this machine has no process list, so no card
+//   processes: ProcessesModel | null   // null: this machine has no process list, so no section
 //   suggest: { name: string, memory: number, ageSec: number | null } | null
 //                                  // the memory line, already past its 5 % floor; ageSec: how old the figure is
 // }
@@ -54,8 +53,9 @@
 // }
 import { chartSlot } from './chart-view.mjs'
 import { frameOf } from './charts.mjs'
+import { diskSize, worstDisk } from './disks.mjs'
 import { h, s } from './dom.mjs'
-import { HISTORY_SLOTS, MAX_VOLUMES, SLOT_MS, toProcessList } from './fleet-binding.mjs'
+import { HISTORY_SLOTS, SLOT_MS, toProcessList } from './fleet-binding.mjs'
 import { duration, size } from './format.mjs'
 import { t } from './i18n.mjs'
 
@@ -73,9 +73,9 @@ const WINDOW_MS = HISTORY_SLOTS * SLOT_MS
 
 // --- the adapter: the only code that reads the binding's shapes -------------------------------------
 
-/** A machine's tiles from its MachineModel (toFleet: `net`, `disk`, `gpu`, `battery`). */
+/** A machine's tiles from its MachineModel (toFleet: `net`, `disk`, `battery`). */
 function tilesOf(machine, now) {
-  const { net, disk, gpu, battery } = machine
+  const { net, disk, battery } = machine
   return {
     network: net
       ? {
@@ -88,8 +88,7 @@ function tilesOf(machine, now) {
           now
         }
       : null,
-    disk: diskOf(disk),
-    gpu: gpu && finite(gpu.pct) ? { pct: gpu.pct, peak: orNull(gpu.stats?.peak), avg: orNull(gpu.stats?.avg), trend: gpu.trend ?? null, now } : null,
+    disk: disk?.volumes.length > 0 ? { readBps: orNull(disk.readBytesPerSec), writeBps: orNull(disk.writeBytesPerSec), volumes: disk.volumes } : null,
     battery:
       battery && battery.present && finite(battery.pct)
         ? {
@@ -101,32 +100,6 @@ function tilesOf(machine, now) {
           }
         : null
   }
-}
-
-/** What the disk tile calls the machine's own disk when its list of disks left it out. */
-const startupDisk = () => t('act.startupDisk')
-
-/** The disk tile's model: traffic over every disk, every volume the machine names, and the space
- *  a single tile shows: the main volume's, else the only volume's, else the machine's own disk
- *  figures. A list without the main volume (it did not answer in time) gets the machine's own
- *  figures as a row of their own, so another volume is never labelled with them. null with
- *  nothing to show. */
-function diskOf(disk) {
-  if (!disk) return null
-  const volumes = (disk.volumes ?? []).map((v) => ({ name: v.name, usedBytes: v.usedBytes, totalBytes: v.totalBytes, pct: v.usedPct, main: v.main }))
-  const ownTotal = finite(disk.totalBytes) && disk.totalBytes > 0 ? disk.totalBytes : null
-  const ownUsed = finite(disk.usedBytes) && disk.usedBytes >= 0 && ownTotal !== null && disk.usedBytes <= ownTotal ? disk.usedBytes : null
-  if (volumes.length > 0 && !volumes.some((v) => v.main) && ownTotal !== null && ownUsed !== null) {
-    volumes.unshift({ name: startupDisk(), usedBytes: ownUsed, totalBytes: ownTotal, pct: (ownUsed / ownTotal) * 100, main: true })
-    // Eight rows at most, as a machine sends: the last named one gives way to it.
-    volumes.splice(MAX_VOLUMES)
-  }
-  const shown = volumes.find((v) => v.main) ?? (volumes.length === 1 ? volumes[0] : null)
-  const traffic = { readBps: orNull(disk.readBytesPerSec), writeBps: orNull(disk.writeBytesPerSec) }
-  const total = shown ? shown.totalBytes : ownTotal
-  const used = shown ? shown.usedBytes : ownUsed
-  if (total === null || used === null) return volumes.length > 0 ? { usedBytes: null, totalBytes: null, ...traffic, volumes } : null
-  return { usedBytes: used, totalBytes: total, ...traffic, volumes }
 }
 
 /** View rows from toProcessList's rows. `share`, when set, is the machine's logical processors: a
@@ -213,7 +186,7 @@ function suggestOf(machine) {
  */
 export function toActivityModel({ machine, list, ui = { sort: 'cpu', query: '' }, now }) {
   const live = machine.online && machine.tier === 'full'
-  const tiles = live ? tilesOf(machine, now) : { network: null, disk: null, gpu: null, battery: null }
+  const tiles = live ? tilesOf(machine, now) : { network: null, disk: null, battery: null }
   const processes = live ? processesOf(machine, list, ui, now) : null
   const tabs = live && (processes !== null || Object.values(tiles).some(Boolean))
   // Fleet Monitor there is too old to read these: before 1.2 on a Mac, before 1.3 anywhere else.
@@ -267,15 +240,6 @@ export function rate(bytesPerSec) {
     u += 1
   }
   return make(value < 9.95 ? value.toFixed(1) : String(Math.round(value)), units[u])
-}
-
-/** A disk's space as the OS reports a disk (decimal): "412 / 994 GB", or "1.42 / 2 TB" from 1,000 GB. */
-export function diskSpace(used, total) {
-  if (total >= 1e12 - 5e8) {
-    const tb = (bytes) => (bytes / 1e12).toFixed(2).replace(/\.?0+$/, '')
-    return `${tb(used)} / ${tb(total)} TB`
-  }
-  return `${Math.round(used / 1e9)} / ${Math.round(total / 1e9)} GB`
 }
 
 const pctText = (value) => String(Math.round(value))
@@ -401,11 +365,17 @@ function meter(pct, caption) {
   ]
 }
 
-function tile({ key, label, tone = 'ok', figure, sub, slot, aria }) {
+/** The main figure on a folded section's line. */
+export const foldFigure = (text, tone = null) => h('span', { class: 'fm-fold-figure', data: { tone } }, text)
+
+// Each of the Activity tab's sections, as view.mjs section() takes it: its title, its level, its
+// figure when folded, and `body`, drawn only while it is open. The small ones share a row.
+
+/** What a small section holds: its figure, one line under it, and a sparkline or a bar. */
+function tile({ figure, sub, slot, aria }) {
   return h(
     'div',
-    { class: 'fm-metric fm-tile', data: { tone }, role: 'group', 'aria-label': aria, 'data-key': `tile:${key}` },
-    h('span', { class: 'fm-metric-label' }, label),
+    { class: 'fm-tile', role: 'group', 'aria-label': aria },
     h('span', { class: 'fm-metric-row' }, figure, h('span', { class: 'fm-sub' }, sub)),
     h('div', { class: 'fm-tile-slot' }, slot)
   )
@@ -414,6 +384,18 @@ function tile({ key, label, tone = 'ok', figure, sub, slot, aria }) {
 /** A big percentage; its figure counts to a new reading (motion.mjs). */
 const bigPct = (value) => h('span', { class: 'fm-big' }, h('span', { class: 'fm-num', 'data-num': pctText(value) }, pctText(value)), h('span', { class: 'fm-unit' }, '%'))
 
+export function networkPart(net) {
+  const down = rate(net.down)
+  return {
+    id: 'network',
+    kind: 'fm-small',
+    title: t('act.network'),
+    tone: 'ok',
+    figure: [h('span', { class: 'fm-sr' }, t('act.networkDown', { rate: down.text })), h('span', { class: 'fm-fold-figure', 'aria-hidden': 'true' }, arrowDown(9), down.text)],
+    body: () => networkTile(net)
+  }
+}
+
 function networkTile(net) {
   const down = rate(net.down)
   const up = rate(net.up)
@@ -421,8 +403,6 @@ function networkTile(net) {
   const values = [...trendValues(net.downTrend), ...trendValues(net.upTrend)]
   const top = values.length > 0 ? Math.max(...values) * 1.15 : 0
   return tile({
-    key: 'network',
-    label: t('act.network'),
     figure: h('span', { class: 'fm-big' }, arrowDown(11), down.n, down.unit ? h('span', { class: 'fm-unit fm-unit--sp' }, down.unit) : null),
     sub: [arrowUp(9), up.text],
     slot: sparkSlot(
@@ -440,12 +420,57 @@ function networkTile(net) {
   })
 }
 
-/** A volume this full is busy, this full strained: a disk near full is what anyone acts on. */
-const diskTone = (pct) => (pct >= 95 ? 'strained' : pct >= 90 ? 'busy' : 'ok')
+/** A GPU's memory this full is busy, this full strained: near full is what anyone acts on. */
+export const fullTone = (pct) => (pct >= 95 ? 'strained' : pct >= 90 ? 'busy' : 'ok')
 
-/** One disk: the Disk tile, named after its volume where the machine names it. Several: one wide
- *  Disks tile with a row per volume. Traffic is over every disk together either way. */
-function diskTile(disk) {
+/** The space of a disk or a GPU's memory as a screen reader has it: with the level its colour shows. */
+const spokenSpace = (space, tone) => (tone === 'ok' ? space : [space, t(`level.${tone}`)].join(t('punct.comma')))
+
+/** How full something is, in one row: its name, the share (`used`: with the word, where the space
+ *  is what is free), the space, and a bar in the colour of its level; first `label`, where nothing
+ *  above the row says what it is. A screen reader has it as a sentence ("Backup: 95% used, …"). */
+export function fullRow(tag, key, { label = null, name, pct, used = null, space, tone = fullTone(pct) }) {
+  return h(
+    tag,
+    { class: 'fm-vol', data: { tone }, 'data-key': key },
+    h('span', { class: 'fm-sr' }, t('act.volumeAria', { name, pct: pctText(pct), space: spokenSpace(space, tone) })),
+    h(
+      'span',
+      { class: 'fm-vol-row', 'aria-hidden': 'true' },
+      label ? h('span', { class: 'fm-metric-label' }, label) : null,
+      h('span', { class: 'fm-vol-label', title: name }, name),
+      h('span', { class: 'fm-vol-pct' }, `${pctText(pct)}%`, used ? h('span', { class: 'fm-used' }, ` ${used}`) : null),
+      h('span', { class: 'fm-vol-space' }, space)
+    ),
+    h('span', { class: 'fm-ws-bar', 'aria-hidden': 'true' }, h('span', { style: { width: `${Math.min(100, Math.max(0, pct))}%` } }))
+  )
+}
+
+/** A disk's space: "582 GB free of 994 GB". */
+const diskSpace = (disk) => t('act.diskSpace', { free: diskSize(disk.freeBytes, disk.windows), total: diskSize(disk.totalBytes, disk.windows) })
+/** On a card, which has less room: "582 GB free". */
+const cardSpace = (disk) => t('act.diskFree', { free: diskSize(disk.freeBytes, disk.windows) })
+/** A disk in one row, in the colour of its level: by its name, or for the machine's own where it sends
+ *  none, "Startup disk". */
+const diskFacts = (disk) => ({ name: disk.name ?? t('act.startupDisk'), pct: disk.usedPct, used: t('view.used'), space: diskSpace(disk), tone: disk.level })
+const diskRow = (tag, key, disk) => fullRow(tag, key, diskFacts(disk))
+/** A row for each of a machine's disks, on either tab. */
+export const diskList = (disks) => h('ul', { class: 'fm-vols' }, disks.map((disk, i) => diskRow('li', `vol:${i}`, disk)))
+/** The disk line of a machine's card, and the same for a screen reader. */
+export const cardDisk = (disk) => fullRow('span', 'disk', { ...diskFacts(disk), label: t('act.disk'), space: cardSpace(disk) })
+export const diskAria = (disk) => t(disk.name ? 'view.aria.disk' : 'view.aria.startupDisk', { name: disk.name, pct: disk.usedPct, space: spokenSpace(cardSpace(disk), disk.level) })
+
+/** How full the disk is that most needs attention, and which one it is where there are several: the
+ *  disks' figure when folded, on either tab. */
+export function diskFigure(volumes) {
+  const worst = worstDisk(volumes)
+  return [volumes.length > 1 ? h('span', { class: 'fm-sub' }, worst.name ?? t('act.startupDisk')) : null, foldFigure(`${worst.usedPct}% ${t('view.used')}`)]
+}
+
+/** One disk: a small section, with its volume's name where the machine gives one. Several: a wide one
+ *  with a row per volume, each an item of its own to a screen reader. Traffic is over every disk
+ *  together either way. */
+export function diskPart(disk) {
   const parts = [
     disk.readBps !== null ? t('act.diskRead', { rate: rate(disk.readBps).text }) : null,
     disk.writeBps !== null ? t('act.diskWrite', { rate: rate(disk.writeBps).text }) : null
@@ -454,76 +479,46 @@ function diskTile(disk) {
     disk.readBps !== null ? t('act.diskReading', { rate: rate(disk.readBps).text }) : null,
     disk.writeBps !== null ? t('act.diskWriting', { rate: rate(disk.writeBps).text }) : null
   ].filter(Boolean)
-  if (disk.volumes.length > 1) return disksTile(disk, parts, spoken)
-  if (disk.totalBytes === null || disk.usedBytes === null) return null
-  const pct = (disk.usedBytes / disk.totalBytes) * 100
-  const space = diskSpace(disk.usedBytes, disk.totalBytes)
-  const name = disk.volumes[0]?.name ?? null
-  return tile({
-    key: 'disk',
-    label: name ? [t('act.disk'), h('span', { class: 'fm-vol-name', title: name }, `· ${name}`)] : t('act.disk'),
-    tone: diskTone(pct),
-    figure: bigPct(pct),
-    sub: space,
-    slot: meter(pct, parts.join(' · ')),
-    aria: t(name ? 'act.diskAriaNamed' : 'act.diskAria', {
-      name,
-      pct: pctText(pct),
-      space,
-      traffic: spoken.length > 0 ? t('act.diskTraffic', { list: spoken.join(t('punct.comma')) }) : ''
-    })
-  })
-}
-
-/** Several volumes: each by name with how full it is, and the traffic over all of them. Each
- *  disk is an item of its own to a screen reader, said in a sentence ("Backup: 95% used, …"). */
-function disksTile(disk, parts, spoken) {
-  const rows = disk.volumes.map((v, i) => {
-    const space = diskSpace(v.usedBytes, v.totalBytes)
-    return h(
-      'li',
-      { class: 'fm-vol', data: { tone: diskTone(v.pct) }, 'data-key': `vol:${i}` },
-      h('span', { class: 'fm-sr' }, t('act.volumeAria', { name: v.name, pct: pctText(v.pct), space })),
-      h(
-        'span',
-        { class: 'fm-vol-row', 'aria-hidden': 'true' },
-        h('span', { class: 'fm-vol-label', title: v.name }, v.name),
-        h('span', { class: 'fm-vol-pct' }, `${pctText(v.pct)}%`),
-        h('span', { class: 'fm-vol-space' }, space)
-      ),
-      h('span', { class: 'fm-ws-bar', 'aria-hidden': 'true' }, h('span', { style: { width: `${Math.min(100, Math.max(0, v.pct))}%` } }))
-    )
-  })
-  return h(
-    'div',
-    { class: 'fm-metric fm-tile fm-tile--wide fm-disks', data: { tone: 'ok' }, role: 'group', 'aria-label': spoken.length > 0 ? t('act.disksAria', { list: spoken.join(t('punct.comma')) }) : t('act.disks'), 'data-key': 'tile:disk' },
-    h('span', { class: 'fm-disks-head', 'aria-hidden': 'true' }, h('span', { class: 'fm-metric-label' }, t('act.disks')), parts.length > 0 ? h('span', { class: 'fm-tile-cap' }, parts.join(' · ')) : null),
-    h('ul', { class: 'fm-vols' }, rows)
-  )
-}
-
-function gpuTile(gpu) {
-  const avg = gpu.avg
-  const peak = gpu.peak ?? gpu.pct
-  return tile({
-    key: 'gpu',
-    label: 'GPU',
-    figure: bigPct(gpu.pct),
-    sub: t('act.gpuPeak', { peak: pctText(peak) }),
-    slot: sparkSlot(
-      'gpu',
-      frameOf(gpu.trend, gpu.now, WINDOW_MS),
-      null,
-      avg === null ? t('act.gpuNoHistory') : t('act.gpuHistory', { avg: pctText(avg), peak: pctText(peak) })
-    ),
-    aria: t('act.gpuAria', { pct: pctText(gpu.pct), peak: pctText(peak) })
-  })
+  const [first, ...others] = disk.volumes
+  const part = { tone: worstDisk(disk.volumes).level, figure: diskFigure(disk.volumes) }
+  if (others.length > 0) {
+    return {
+      ...part,
+      id: 'volumes',
+      kind: '',
+      title: t('act.disks'),
+      label: spoken.length > 0 ? t('act.disksAria', { list: spoken.join(t('punct.comma')) }) : undefined,
+      sub: parts.length > 0 ? h('span', { 'aria-hidden': 'true' }, parts.join(' · ')) : '',
+      body: () => diskList(disk.volumes)
+    }
+  }
+  const { name, usedPct: pct } = first
+  const space = diskSpace(first)
+  return {
+    ...part,
+    id: 'disk',
+    kind: 'fm-small',
+    title: t('act.disk'),
+    sub: name ? h('span', { title: name }, name) : '',
+    body: () =>
+      tile({
+        figure: h('span', {}, bigPct(pct), h('span', { class: 'fm-used' }, ` ${t('view.used')}`)),
+        sub: space,
+        slot: meter(pct, parts.join(' · ')),
+        aria: t(name ? 'act.diskAriaNamed' : 'act.diskAria', {
+          name,
+          pct: pctText(pct),
+          space: spokenSpace(space, first.level),
+          traffic: spoken.length > 0 ? t('act.diskTraffic', { list: spoken.join(t('punct.comma')) }) : ''
+        })
+      })
+  }
 }
 
 const BATTERY_KEY = { charging: 'act.batteryCharging', discharging: 'act.batteryDischarging', charged: 'act.batteryCharged', 'not-charging': 'act.batteryNotCharging' }
 const batteryWord = (state) => (BATTERY_KEY[state] ? t(BATTERY_KEY[state]) : undefined)
 
-function batteryTile(b) {
+export function batteryPart(b) {
   const time = b.minutes !== null && b.minutes > 0 ? duration(b.minutes * 60) : null
   const watts = b.watts !== null ? `${Math.round(b.watts)} W` : null
   const caption =
@@ -534,32 +529,20 @@ function batteryTile(b) {
         : [t('act.batteryAdapter')]
   const text = caption.filter(Boolean).join(' · ')
   const tone = b.state === 'discharging' ? (b.pct <= 10 ? 'critical' : b.pct <= 20 ? 'busy' : 'ok') : 'ok'
-  return tile({
-    key: 'battery',
-    label: t('act.battery'),
+  return {
+    id: 'battery',
+    kind: 'fm-small',
+    title: t('act.battery'),
     tone,
-    figure: bigPct(b.pct),
-    sub: batteryWord(b.state),
-    slot: meter(b.pct, text),
-    aria: t(text ? 'act.batteryAriaMore' : 'act.batteryAria', { pct: pctText(b.pct), state: batteryWord(b.state), text })
-  })
-}
-
-/** One card of tiles; a tile the machine does not report is not drawn, and with none, no card. */
-export function tilesSection(tiles) {
-  const out = []
-  const names = []
-  const disk = tiles.disk ? diskTile(tiles.disk) : null
-  // Several volumes make one wide tile: it goes after the small ones, which then pair up.
-  const wide = disk !== null && tiles.disk.volumes.length > 1
-  if (tiles.network) out.push(networkTile(tiles.network)), names.push(t('act.tilesNetwork'))
-  if (disk && !wide) out.push(disk), names.push(t('act.tilesDisk'))
-  if (tiles.gpu) out.push(gpuTile(tiles.gpu)), names.push(t('act.tilesGpu'))
-  if (tiles.battery) out.push(batteryTile(tiles.battery)), names.push(t('act.tilesBattery'))
-  if (disk && wide) out.push(disk), names.push(t('act.tilesDisks'))
-  if (out.length === 0) return null
-  const label = names.join(t('punct.comma'))
-  return h('section', { class: 'fm-section fm-tiles', 'aria-label': label.charAt(0).toUpperCase() + label.slice(1), 'data-key': 'tiles' }, out)
+    figure: foldFigure(`${pctText(b.pct)}%`),
+    body: () =>
+      tile({
+        figure: bigPct(b.pct),
+        sub: batteryWord(b.state),
+        slot: meter(b.pct, text),
+        aria: t(text ? 'act.batteryAriaMore' : 'act.batteryAria', { pct: pctText(b.pct), state: batteryWord(b.state), text })
+      })
+  }
 }
 
 // --- the list: order, search, the cut ---------------------------------------------------------------
@@ -701,7 +684,7 @@ function head(p) {
 /** A row's accessible name: complete at every width, whatever columns show. */
 function rowLabel(r, p) {
   const parts = [r.name, t('act.rowCpu', { cpu: procCpu(r.cpu), of: cpuOf(p) })]
-  if (p.energy && p.sort === 'energy') parts.push(t('act.rowEnergy', { energy: energyText(r.energy) }))
+  if (p.energy) parts.push(t('act.rowEnergy', { energy: energyText(r.energy) }))
   parts.push(t('act.rowMemory', { size: size(r.memory) }))
   return parts.join(t('punct.comma'))
 }
@@ -779,16 +762,23 @@ function skeleton(p) {
 }
 
 /**
- * The Processes card. `shown` are the rows to draw (ordered, searched and cut by the view),
+ * The Processes section: how many beside its title, search and sort in its heading's line where
+ * there is room. `shown` are the rows to draw (ordered, searched and cut by the view),
  * `matches` how many rows the search matched in all, `open` the open row's key, `tabStop` the key of
  * the row that holds the list's one tab stop, `machineName` the machine's name (remote text),
  * `announce` what the live region says, and `now` the worker's clock.
  */
-export function processesSection(p, { shown, matches, open, tabStop, machineName, announce, since }) {
+export function processesPart(p, list) {
+  const count = countText(p, list.matches)
+  return { id: 'processes', kind: '', title: t('act.processes'), sub: count, figure: foldFigure(count), tools: toolbar(p), body: () => processList(p, list) }
+}
+
+function processList(p, { shown, matches, open, tabStop, machineName, announce, since }) {
   const query = p.query.trim()
-  const nodes = [h('div', { class: 'fm-proc-top', 'data-key': 'proc-top' }, h('h2', {}, t('act.processes')), h('span', { class: 'fm-sub' }, countText(p, matches)), toolbar(p))]
+  const sorted = { sort: p.sort, energy: p.energy ? '' : null }
+  const nodes = []
   if (p.state === 'loading') {
-    nodes.push(h('div', { class: 'fm-proc-list', 'data-key': 'proc-loading' }, head(p), skeleton(p)))
+    nodes.push(h('div', { class: 'fm-proc-list', 'aria-busy': 'true', data: sorted, 'data-key': 'proc-loading' }, head(p), skeleton(p)))
   } else if (p.state === 'blocked') {
     nodes.push(h('p', { class: 'fm-note', 'data-key': 'proc-blocked' }, t('act.blocked')))
   } else if (p.state === 'failed') {
@@ -807,7 +797,7 @@ export function processesSection(p, { shown, matches, open, tabStop, machineName
     nodes.push(
       h(
         'div',
-        { class: 'fm-proc-list', 'data-key': 'proc-list' },
+        { class: 'fm-proc-list', data: sorted, 'data-key': 'proc-list' },
         head(p),
         h(
           'ul',
@@ -834,15 +824,5 @@ export function processesSection(p, { shown, matches, open, tabStop, machineName
     )
   }
   nodes.push(h('p', { class: 'fm-sr', role: 'status', 'aria-live': 'polite', 'data-key': 'proc-status' }, announce))
-  return h(
-    'section',
-    {
-      class: 'fm-section fm-procs-card',
-      'aria-label': t('act.processes'),
-      'aria-busy': p.state === 'loading' ? 'true' : null,
-      data: { sort: p.sort, energy: p.energy ? '' : null },
-      'data-key': 'procs-card'
-    },
-    nodes
-  )
+  return nodes
 }

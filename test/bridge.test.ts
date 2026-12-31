@@ -8,6 +8,7 @@ import type { FleetMode, FleetUpdate, MachineState } from '../src/model.ts'
 import type { MachineEntry } from '../src/poller.ts'
 import { readSettings } from '../src/settings.ts'
 import { statusBarView } from '../src/status-bar.ts'
+import { languages, setLanguage } from '../panel/i18n.mjs'
 import { readFileSync } from 'node:fs'
 import { FakeTime, localSample, macMemory } from './helpers.ts'
 
@@ -105,6 +106,42 @@ describe('PanelBridge', () => {
     assert.equal(bridge.snapshot().starLink, false)
     starLink = true
     assert.equal(bridge.flush()?.starLink, true)
+  })
+
+  test('the Show GPU on machine cards setting goes with every snapshot and post; off when not given', () => {
+    const time = new FakeTime()
+    let gpuOnCards = true
+    const deps = {
+      source: source(time, [{ state: machine('local'), history: ringWith(time, 5, 5_000) }], { value: 'fast' }),
+      post: () => {},
+      now: time.now,
+      cli: () => ({ path: null, source: null, error: null }),
+      setTimeout: time.setTimeout,
+      clearTimeout: time.clearTimeout
+    }
+    assert.equal(new PanelBridge(deps).snapshot().gpuOnCards, false)
+    const bridge = new PanelBridge({ ...deps, gpuOnCards: () => gpuOnCards })
+    assert.equal(bridge.snapshot().gpuOnCards, true)
+    gpuOnCards = false
+    assert.equal(bridge.flush()?.gpuOnCards, false)
+  })
+
+  test('the Disk space setting goes with every snapshot and post; off when not given (1.7)', () => {
+    const time = new FakeTime()
+    let diskSpace = true
+    const deps = {
+      source: source(time, [{ state: machine('local'), history: ringWith(time, 5, 5_000) }], { value: 'fast' }),
+      post: () => {},
+      now: time.now,
+      cli: () => ({ path: null, source: null, error: null }),
+      setTimeout: time.setTimeout,
+      clearTimeout: time.clearTimeout
+    }
+    assert.equal(new PanelBridge(deps).snapshot().diskSpace, false)
+    const bridge = new PanelBridge({ ...deps, diskSpace: () => diskSpace })
+    assert.equal(bridge.snapshot().diskSpace, true)
+    diskSpace = false
+    assert.equal(bridge.flush()?.diskSpace, false)
   })
 
   test('a snapshot over the size cap thins history instead of failing', () => {
@@ -365,6 +402,49 @@ describe('statusBarView', () => {
   })
 })
 
+describe('what Orca takes for a status bar item', () => {
+  test('in every language, however many machines there are: the one in trouble first, and how many are left out', () => {
+    const fine = Array.from({ length: 7 }, (_, i) => machine(`env-${i}`, { name: `Build Box number ${i}` }))
+    const hot = machine('env-hot', { cpu: 99, name: 'A very long machine name that keeps going and going, and on' })
+    const away = machine('env-away', { status: 'offline' })
+    try {
+      for (const { id } of languages()) {
+        setLanguage(id)
+        for (const paused of [false, true]) {
+          const v = statusBarView([machine('local', { cpu: 99 }), ...fine, away, hot], { remotesPaused: paused })
+          assert.ok(v.text.length <= 64 && v.tooltip.length <= 256, `${id}: ${v.text.length}, ${v.tooltip.length}`)
+          assert.match(v.tooltip, /^Fleet Monitor\nlocal/, id)
+          assert.equal(/\n\+\d+$/.test(v.tooltip), !paused, id)
+        }
+      }
+    } finally {
+      setLanguage('en')
+    }
+    const lines = statusBarView([...fine, away, hot]).tooltip.split('\n')
+    assert.match(lines[1]!, /^A very long machine name/)
+    assert.equal(lines[2], 'env-away: offline')
+    assert.equal(lines.length - 2 + Number(lines.at(-1)), 9, 'every machine is listed or counted')
+  })
+
+  test('starts with the machine the text names; lost ones come by the level they were at', () => {
+    const lost = (id: string, level: 'strained' | 'critical') => ({ ...machine(id), lost: { how: 'stale' as const, since: 1, lastReadingAt: 0, level, summary: 'x'.repeat(100) } })
+    const critical = machine('env-hot', { cpu: 99 })
+    const starts = (...all: MachineState[]) => {
+      const { text, tooltip } = statusBarView(all)
+      return [text.split(' ')[0], ...tooltip.split('\n').slice(1).map((line) => line.split(':')[0])]
+    }
+    assert.deepEqual(starts(lost('env-a', 'strained'), critical), ['env-hot', 'env-hot', 'env-a'])
+    assert.deepEqual(starts(critical, lost('env-a', 'strained'), lost('env-b', 'critical')), ['env-b', 'env-b', 'env-hot', '+1'])
+  })
+
+  test('a line too long by itself is cut short', () => {
+    const state = machine('env-a', { cpu: 99 })
+    const { tooltip } = statusBarView([{ ...state, health: { ...state.health, reasons: ['x'.repeat(400)] } }, machine('local')])
+    assert.equal(tooltip.length, 256)
+    assert.match(tooltip, /^Fleet Monitor\nenv-a: critical \(x+…\n\+1$/)
+  })
+})
+
 describe('readSettings', () => {
   test('defaults', () => {
     const s = readSettings({})
@@ -430,7 +510,7 @@ describe('statusBarView and memory (1.1)', () => {
     assert.equal(v.tone, 'warning')
     assert.match(
       v.tooltip,
-      /\nMac mini: strained \(macOS memory pressure warning, 12% available; memory pressure 88% ≥ 88%\) · CPU 12% · RAM 94% used \(15\.1\/16 GB\) · swap 6\.2 GB · memory pressure warning$/
+      /\nMac mini: strained \(macOS memory pressure warning, 12% available; memory pressure 88% ≥ 88%\) · CPU 12% · RAM 94% used \(15\.1\/16 GB\) · swap 6\.2 GB · memory pressure warning\n/
     )
   })
 
@@ -446,7 +526,7 @@ describe('statusBarView and memory (1.1)', () => {
     })
     const v = statusBarView([machine('local'), state])
     assert.equal(v.text, 'Build Box memory strained')
-    assert.match(v.tooltip, /Build Box: strained \(memory pressure 90% ≥ 88%\) · CPU ~25% \(estimate\) · memory pressure 90%$/)
+    assert.match(v.tooltip, /Build Box: strained \(memory pressure 90% ≥ 88%\) · CPU ~25% \(estimate\) · memory pressure 90%\n/)
     assert.ok(!/used/.test(v.tooltip.split('\n').find((l) => l.startsWith('Build Box'))!))
   })
 
@@ -473,7 +553,19 @@ describe('readSettings (1.1)', () => {
     assert.equal(readSettings({ fahrenheit: 'yes' }).fahrenheit, false)
   })
 
-  test('the manifest declares both settings, and the notifications capability', () => {
+  test('no GPU on the machine cards unless it is turned on (1.7)', () => {
+    assert.equal(readSettings({}).gpuOnCards, false)
+    assert.equal(readSettings({ gpuOnCards: true }).gpuOnCards, true)
+    assert.equal(readSettings({ gpuOnCards: 'yes' }).gpuOnCards, false)
+  })
+
+  test('disk space is on unless it is turned off (1.7)', () => {
+    assert.equal(readSettings({}).diskSpace, true)
+    assert.equal(readSettings({ diskSpace: false }).diskSpace, false)
+    assert.equal(readSettings({ diskSpace: 'no' }).diskSpace, true)
+  })
+
+  test('the manifest declares the settings, in an order that makes sense, and the notifications capability', () => {
     const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8')) as {
       version: string
       contributes: { settings: { key: string; type: string; default: unknown; minimum?: number; maximum?: number }[] }
@@ -482,7 +574,18 @@ describe('readSettings (1.1)', () => {
     const setting = (key: string) => manifest.contributes.settings.find((s) => s.key === key)
     assert.deepEqual(setting('ramUsedBusyPercent') && [setting('ramUsedBusyPercent')!.type, setting('ramUsedBusyPercent')!.default, setting('ramUsedBusyPercent')!.minimum, setting('ramUsedBusyPercent')!.maximum], ['integer', 90, 1, 100])
     assert.deepEqual(setting('memoryAlerts') && [setting('memoryAlerts')!.type, setting('memoryAlerts')!.default], ['boolean', true])
+    assert.deepEqual(setting('diskSpace') && [setting('diskSpace')!.type, setting('diskSpace')!.default], ['boolean', true])
     assert.deepEqual(manifest.capabilities.map((c) => c.kind), ['settings:own', 'notifications:show'])
-    assert.equal(manifest.version, '1.6.1')
+    // Orca draws them in this order, in one list without headings: what is shown, alerts and health
+    // levels, colours, how often machines are read, SSH, and the rest.
+    assert.deepEqual(manifest.contributes.settings.map((s) => s.key), [
+      ...['language', 'gpuOnCards', 'fahrenheit', 'starLink'],
+      ...['diskSpace', 'memoryAlerts', 'cpuBusyPercent', 'cpuStrainedPercent', 'cpuCriticalPercent', 'memoryBusyPercent', 'memoryStrainedPercent', 'memoryCriticalPercent', 'ramUsedBusyPercent'],
+      ...['colorOk', 'colorBusy', 'colorStrained', 'colorCritical'],
+      ...['fastIntervalSeconds', 'slowIntervalSeconds', 'backgroundMonitoring'],
+      'sshMachines',
+      ...['beacon', 'cliPath']
+    ])
+    assert.equal(manifest.version, '1.7.0')
   })
 })

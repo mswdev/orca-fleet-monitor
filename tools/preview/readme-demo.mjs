@@ -89,7 +89,7 @@ const orca = {
   locale: 'en',
   plugin: {
     request(name, input) {
-      if (name === 'fleet.snapshot') return Promise.resolve({ ...sampleActivitySnapshot(clock), seq })
+      if (name === 'fleet.snapshot') return Promise.resolve({ ...sampleActivitySnapshot(clock, 'disks'), seq })
       if (name === 'fleet.processes') return Promise.resolve(sampleProcesses(input?.id, START))
       if (name === 'fleet.heartbeat') return Promise.resolve({ ok: true, mode: 'fast', seq })
       return Promise.resolve({ ok: true })
@@ -105,12 +105,13 @@ const orca = {
 function post(k) {
   setReading(k)
   seq += 1
-  const snapshot = sampleActivitySnapshot(clock)
+  const snapshot = sampleActivitySnapshot(clock, 'disks')
   const appended = {}
   for (const m of snapshot.machines) {
     if (!m.online) continue
     appended[m.id] = { t: [clock], cpu: [m.cpu?.percent ?? null], mem: [m.memory?.percent ?? null] }
-    for (const key of ['rx', 'tx', 'gpu']) if (Array.isArray(m.history[key])) appended[m.id][key] = [m.history[key].at(-1)]
+    for (const key of ['rx', 'tx']) if (Array.isArray(m.history[key])) appended[m.id][key] = [m.history[key].at(-1)]
+    if (m.history.gpus) appended[m.id].gpus = Object.fromEntries(Object.entries(m.history.gpus).map(([id, use]) => [id, [use.at(-1)]]))
   }
   const machines = snapshot.machines.map(({ history, ...m }) => ({ ...m, lastSeenAt: m.online ? clock : m.lastSeenAt }))
   const update = { ...snapshot, seq, generatedAt: clock, recentMs: 30_000, machines, appended }
@@ -135,9 +136,13 @@ let everySecond = () => {}
 // at the next one. Motion is on whatever the page's reduced-motion setting says.
 let motionClock = 0
 let queued = []
+/** The order of the sections and the folded ones are the clip's own: the same start on every run. */
+const forgotten = () => ({ load: () => null, save() {} })
 const binding = createFleetBinding(orca, { now: () => clock, setInterval: () => 0, clearInterval: () => {} })
 mountFleetView(document.getElementById('app'), {
   binding,
+  folds: forgotten(),
+  orders: { machines: forgotten(), overview: forgotten(), activity: forgotten() },
   now: () => clock,
   setInterval: (fn) => {
     everySecond = fn
@@ -165,7 +170,7 @@ function stepAnimations(n) {
   }
 }
 
-// --- the script: where the pointer goes, what it clicks, when the page scrolls ---------------------
+// --- the script: where the pointer goes, what it clicks and what it drags ---------------------------
 
 /** Off the right edge: the pointer comes in from there and leaves that way. */
 const REST = { x: window.innerWidth + 24, y: Math.round(window.innerHeight * 0.64) }
@@ -173,21 +178,22 @@ const centreOf = (selector) => {
   const rect = document.querySelector(selector)?.getBoundingClientRect()
   return rect ? { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) } : null
 }
+/** The heading line of a section, which folds it when clicked and carries it when dragged. */
+const headOf = (id) => centreOf(`[data-move="${id}"] .fm-section-head`)
 /** Pointer moves, each over frames `from`..`to`, to where `target` is when the move starts: in to
- *  a machine's card, to its Activity tab, out of the way while the list scrolls, to Overview, in
- *  to Back, and out again. */
+ *  a machine's card, to Memory's heading, to Disks' heading, with it to the top of the page, to the
+ *  Activity tab, to Back, and out again. */
 const MOVES = [
-  { from: 9, to: 19, target: () => centreOf(`[data-action="open"][data-id="${CSS.escape(opened.id)}"]`) },
-  { from: 27, to: 35, target: () => centreOf('[data-tab="activity"]') },
-  { from: 41, to: 47, target: () => REST },
-  { from: 63, to: 71, target: () => centreOf('[data-tab="overview"]') },
-  { from: 79, to: 87, target: () => centreOf('[data-action="back"]') },
-  { from: 93, to: 100, target: () => REST }
+  { from: 3, to: 11, target: () => centreOf(`[data-action="open"][data-id="${CSS.escape(opened.id)}"]`) },
+  { from: 23, to: 30, target: () => centreOf('[data-action="fold"][data-id="memory"]') },
+  { from: 38, to: 43, target: () => headOf('disks') },
+  { from: 47, to: 57, target: () => headOf('cpu') },
+  { from: 66, to: 71, target: () => centreOf('[data-tab="activity"]') },
+  { from: 83, to: 88, target: () => centreOf('[data-action="back"]') },
+  { from: 95, to: 102, target: () => REST }
 ]
-/** Frames on which the button is held down; the click lands when it comes up. */
-const PRESSES = [22, 38, 74, 90]
-/** The Activity tab is taller than the panel: its list scrolls part of the way over these frames. */
-const SCROLL = { from: 49, to: 59, share: 0.5 }
+/** Frames `from`..`to` with the button held down: a click each, but for the drag. */
+const HELD = [[14, 14], [32, 32], [45, 60], [73, 73], [90, 90]]
 const FRAMES = 104
 
 const ease = (t) => (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2)
@@ -220,7 +226,7 @@ window.demo = {
   fps: FPS,
   frames: FRAMES,
   pointer(n) {
-    return { ...pointerAt(n), down: PRESSES.includes(n) }
+    return { ...pointerAt(n), down: HELD.some(([from, to]) => n >= from && n <= to) }
   },
   /** Sets the clocks to frame n, before its input. */
   at(n) {
@@ -232,13 +238,8 @@ window.demo = {
     for (const fn of queued.splice(0)) fn()
     if (n % TICK_FRAMES === 0) post(n / TICK_FRAMES)
     everySecond()
-    if (document.querySelector('#fm-tab-activity[aria-selected="true"]') && n >= SCROLL.from && n <= SCROLL.to) {
-      const end = document.documentElement.scrollHeight - window.innerHeight
-      const t = ease(Math.min(1, (n - SCROLL.from + 1) / (SCROLL.to - SCROLL.from + 1)))
-      window.scrollTo(0, Math.round(end * SCROLL.share * t))
-    }
     const at = pointerAt(n)
-    const sincePress = Math.min(...PRESSES.map((p) => (n >= p ? n - p : Infinity)))
+    const sincePress = Math.min(...HELD.map(([from, to]) => (n >= from ? Math.max(0, n - to) : Infinity)))
     pointer.style.transform = `translate(${at.x - 2}px, ${at.y - 1}px) scale(${sincePress === 0 ? 0.86 : 1})`
     ring.style.transform = `translate(${at.x}px, ${at.y}px) scale(${0.5 + 0.28 * sincePress})`
     ring.style.opacity = sincePress <= 3 ? String(0.9 - 0.25 * sincePress) : '0'

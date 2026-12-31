@@ -8,13 +8,10 @@
 //          [--only stills|demo]
 //
 // Writes, each in a light and a dark version:
-//   hero-*.png          the overview beside one machine's detail
-//   level-basic-*.png   the top of a basic machine's detail, under a caption
-//   level-full-*.png    the top of a full machine's detail, under a caption
-//   memory-*.png        a full machine's memory section
-//   install-*.png       a basic machine's install row, open
-//   activity-*.png      this computer's Activity tab: its tiles and the top of its process list
-//   demo-*.gif          the panel in use (needs ffmpeg; skipped with a note when there is none)
+//   hero-*.png   the overview beside one machine's detail
+//   gpus-*.png   the GPU sections of a machine with four of them
+//   ssh-*.png    connecting to a machine over SSH: its address, and the question about a new key
+//   demo-*.gif   the panel in use (needs ffmpeg; skipped with a note when there is none)
 //
 // The stills are the elements marked data-shot in tools/preview/readme.html. The animation is
 // tools/preview/readme-demo.html, stepped one frame at a time, so the same frames come out on
@@ -29,7 +26,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { ROOT, startPreviewServer } from '../preview-server.mjs'
 
-const STILL_SCENES = ['hero', 'levels', 'memory', 'install', 'activity']
+const STILL_SCENES = ['hero', 'gpus', 'ssh']
 const THEMES = ['light', 'dark']
 /** The animation: a sidebar-sized panel, at one and a half device pixels a pixel to keep the file small. */
 const DEMO = { width: 380, height: 676, scale: 1.5, motion: true }

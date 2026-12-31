@@ -1,15 +1,24 @@
-// The overview's own order of machines. A card is dragged to a new place (a mouse or a pen moves
-// it at once, a finger after a short press, so a swipe still scrolls), or moved with Alt and an
-// arrow key while it has focus. Nothing turns it on: before anyone moves a card the overview keeps
-// the worker's order (this computer first, then by name), and machines the saved order does not
-// name (paired since) follow the ones it does.
+// A person's own order: of the machines' cards, and of the sections on a machine's two tabs. A card
+// is dragged to a new place (a mouse or a pen moves it at once, a finger after a short press, so a
+// swipe still scrolls), or moved with Alt and an arrow key while it has focus; a section the same
+// way, by its heading. Nothing turns it on: before anyone moves a card the overview keeps the
+// worker's order (this computer first, then by name), and machines the saved order does not name
+// (paired since) follow the ones it does. The sections have one order for every machine, though
+// not every machine has them all: fillOrder() and moveAmong() keep a place for each.
+//
+// "Card" below is either. What can be moved carries `data-move` (its id in the order), and what it
+// is held by `data-grip`: the whole of a machine's card, or a section's heading line.
 //
 // The order is this frame's to keep: localStorage, which Orca's desktop app gives each plugin's
 // frames in a partition of their own that lasts across updates. Where a frame has no storage of
-// its own (Orca's browser and mobile clients), it lasts until the panel closes.
+// its own (Orca's browser and mobile clients), it lasts until the panel closes. The sections a
+// person folds on a machine's page are kept there the same way.
 
-/** Where the order is kept. */
-export const ORDER_KEY = 'fleet-monitor.order'
+import { place } from './dom.mjs'
+
+/** Where each order is kept, and the folded sections. */
+export const ORDER_KEYS = { machines: 'fleet-monitor.order', overview: 'fleet-monitor.order.overview', activity: 'fleet-monitor.order.activity' }
+export const FOLD_KEY = 'fleet-monitor.folded'
 /** More ids than any fleet has, and longer than any id: a stored value past these is cut. */
 const MAX_IDS = 500
 const MAX_ID_LENGTH = 512
@@ -64,6 +73,23 @@ export function mergeOrder(shown, saved) {
   return cleanIds([...shown, ...(saved ?? []).filter((id) => !here.has(id))])
 }
 
+/** `order` with every id of `usual`: one it does not name goes after the one it usually follows. */
+export function fillOrder(order, usual) {
+  const all = [...order]
+  usual.forEach((id, i) => {
+    if (!all.includes(id)) all.splice(all.indexOf(usual[i - 1]) + 1, 0, id)
+  })
+  return all
+}
+
+/** `order`, which may name sections this machine lacks, with `id` where `shown` (the ones on screen)
+ *  now has it: after the one before it, or first of them. All the others keep their places. */
+export function moveAmong(order, shown, id) {
+  const rest = order.filter((x) => x !== id)
+  const at = shown.indexOf(id)
+  return moved(rest, id, at > 0 ? rest.indexOf(shown[at - 1]) + 1 : rest.indexOf(shown[1]))
+}
+
 function frameStorage() {
   try {
     // Reading the property throws in a frame with an opaque origin. The window's, not a global:
@@ -74,14 +100,14 @@ function frameStorage() {
   }
 }
 
-/** The kept order: `load()` is null when nothing was kept. A frame whose storage refuses keeps it
- *  in memory instead, for as long as the panel is open. */
-export function createOrderStore(storage = frameStorage()) {
+/** A list of ids kept under `key`: `load()` is null when nothing was kept. A frame whose storage
+ *  refuses keeps it in memory instead, for as long as the panel is open. */
+function createListStore(key, storage) {
   let memory = null
   return {
     load() {
       try {
-        const raw = storage?.getItem(ORDER_KEY)
+        const raw = storage?.getItem(key)
         if (typeof raw === 'string') return cleanIds(JSON.parse(raw))
       } catch {
         // Unreadable or refused: what this panel kept, if anything.
@@ -91,17 +117,17 @@ export function createOrderStore(storage = frameStorage()) {
     save(ids) {
       memory = cleanIds(ids)
       try {
-        storage?.setItem(ORDER_KEY, JSON.stringify(memory))
+        storage?.setItem(key, JSON.stringify(memory))
       } catch {
         // Refused (no storage here, or full): kept in memory.
       }
     },
-    /** Another Fleet Monitor panel (another window) changed the order. */
+    /** Another Fleet Monitor panel (another window) changed the list. */
     onChange(listener) {
       const target = globalThis.window
       if (!storage || typeof target?.addEventListener !== 'function') return () => {}
       const handler = (event) => {
-        if (event.key === ORDER_KEY || event.key === null) listener()
+        if (event.key === key || event.key === null) listener()
       }
       target.addEventListener('storage', handler)
       return () => target.removeEventListener?.('storage', handler)
@@ -109,10 +135,20 @@ export function createOrderStore(storage = frameStorage()) {
   }
 }
 
+/** The order of the overview's cards, by machine id, and of the sections on a machine's two tabs. */
+export const createOrderStores = (storage = frameStorage()) =>
+  Object.fromEntries(Object.entries(ORDER_KEYS).map(([list, key]) => [list, createListStore(key, storage)]))
+/** Which sections of a machine's page are folded, on every machine: "cpu", "gpu:2", … */
+export const createFoldStore = (storage = frameStorage()) => createListStore(FOLD_KEY, storage)
+
 const num = (value) => (Number.isFinite(value) ? value : 0)
 
-/** A card's place in the grid's layout, which a transform (its own, or a neighbour's slide) does
- *  not change: the grid is the cards' offset parent. */
+/** The cards on screen, in their order: only one list of them is shown at a time. */
+export const cardsIn = (root) => [...root.querySelectorAll('[data-move]')]
+export const cardId = (card) => card.getAttribute('data-move')
+
+/** A card's place in its list's layout, which a transform (its own, or a neighbour's slide) does
+ *  not change: the list is the cards' offset parent. */
 function box(el) {
   return { x: num(el.offsetLeft), y: num(el.offsetTop), w: num(el.offsetWidth), h: num(el.offsetHeight) }
 }
@@ -131,7 +167,7 @@ export function revealCard(root, card, win = globalThis.window) {
   const height = num(win?.innerHeight)
   if (!card || height <= 0 || typeof win?.scrollBy !== 'function') return
   const above = rectOf(root.querySelector('.fm-top')).bottom
-  const top = rectOf(root.querySelector('.fm-grid')).top + box(card).y
+  const top = rectOf(card.parentNode).top + box(card).y
   const bottom = top + box(card).h
   let by = 0
   if (top < above + REVEAL_PX) by = top - above - REVEAL_PX
@@ -141,30 +177,41 @@ export function revealCard(root, card, win = globalThis.window) {
 }
 
 /**
- * The index the dragged card should move to with the pointer at `p` (grid coordinates): that of
- * the card under the pointer, once the pointer is past its middle in the direction of travel
- * (across, within a row; down or up, between rows). Short of the middle, or off every card, the
- * dragged card stays: past the middle, the swap leaves the pointer over the dragged card, so cards
- * of different heights never trade back and forth.
+ * The card's box at each place it could have among `cards`: it is put there, measured, and put back,
+ * all before the next paint. So the page's own layout decides, whatever it is (rows, two columns, a
+ * row that wraps), and a place does not depend on where the card is now.
  */
-export function targetIndex(cards, dragged, p) {
-  const from = cards.indexOf(dragged)
-  if (from < 0) return -1
-  const home = box(dragged)
-  for (let j = 0; j < cards.length; j += 1) {
-    if (j === from) continue
-    const r = box(cards[j])
-    if (p.x < r.x || p.x > r.x + r.w || p.y < r.y || p.y > r.y + r.h) continue
-    const sameRow = Math.abs(r.y - home.y) < 1
-    const mid = sameRow ? r.x + r.w / 2 : r.y + r.h / 2
-    const at = sameRow ? p.x : p.y
-    return (j > from ? at > mid : at < mid) ? j : from
+function placesOf(card, cards, win) {
+  const list = card.parentNode
+  const next = card.nextSibling
+  const others = cards.filter((c) => c !== card)
+  const at = (before) => {
+    place(list, card, before)
+    return box(card)
   }
-  return from
+  const focused = card.ownerDocument.activeElement
+  const y = win?.scrollY
+  const places = [...others.map(at), at(others.at(-1)?.nextSibling ?? null)]
+  place(list, card, next)
+  // A page that was shorter for a moment has scrolled, and a browser that cannot move a node in
+  // place has dropped the focus in it.
+  if (win?.scrollY !== y) win.scrollTo(0, y)
+  if (card.ownerDocument.activeElement !== focused) focused?.focus?.({ preventScroll: true })
+  return places
 }
 
 /**
- * Drags the overview's cards. The view keeps the order and draws it; this follows the pointer:
+ * Which of `places` a card at place `now` should take, held by its point `grab` (how far across it,
+ * and how far down) with the pointer at `p`: the one whose own such point is nearest. Another has to
+ * be nearer by more than a hand trembles, or two would trade back and forth on the line between them.
+ */
+export function nearestPlace(places, now, p, grab) {
+  const far = (at) => Math.hypot(at.x + grab.across * at.w - p.x, at.y + grab.y - p.y)
+  return places.reduce((best, at, i) => (far(at) < far(places[best]) - DRAG_PX ? i : best), now)
+}
+
+/**
+ * Drags the cards on screen. The view keeps the order and draws it; this follows the pointer:
  * `begin(id)` when a card lifts, `move(ids)` each time it should take another place, `end(commit)`
  * when it is dropped (`true`) or the drag is called off (`false`: Escape, a lost pointer, the
  * window losing focus). `sync()` runs after every draw, which puts the lifted card back under the
@@ -184,25 +231,24 @@ export function createCardDrag({
 }) {
   /** A press that may become a drag: { id, pointerId, touch, x, y, token }. */
   let press = null
-  /** The drag: { id, pointerId, grab: {x, y}, x, y, offset: {x, y} }. */
+  /** The drag: { id, pointerId, grab: {across, y}, x, y, offset: {x, y}, places }. */
   let drag = null
-  /** A drag just ended: the click its release makes must not open the card. */
+  /** A drag just ended: the click its release makes must not open or fold the card. */
   let swallow = false
   let scrolling = false
 
-  const grid = () => root.querySelector('.fm-grid')
-  const cards = () => [...root.querySelectorAll('.fm-grid [data-action="open"][data-id]')]
-  const cardOf = (id) => cards().find((c) => c.getAttribute('data-id') === id) ?? null
+  const cardOf = (id) => cardsIn(root).find((c) => cardId(c) === id) ?? null
+  /** The list the cards are in. */
+  const grid = () => cardsIn(root)[0]?.parentNode ?? null
 
-  /** The pointer in the grid's coordinates (the page may have scrolled since it moved). */
+  /** The pointer in the list's coordinates (the page may have scrolled since it moved). */
   function local(x, y) {
-    const g = grid()
-    const r = typeof g?.getBoundingClientRect === 'function' ? g.getBoundingClientRect() : { left: 0, top: 0 }
+    const r = rectOf(grid())
     return { x: x - r.left, y: y - r.top }
   }
 
   /** Puts the lifted card under the pointer, wherever the layout has its place now. It stays
-   *  within the grid: past its edge it would widen the page, or lengthen it as it scrolls. */
+   *  within the list: past its edge it would widen the page, or lengthen it as it scrolls. */
   function follow() {
     if (!drag) return
     const card = cardOf(drag.id)
@@ -211,23 +257,19 @@ export function createCardDrag({
     const home = box(card)
     const g = box(grid() ?? card)
     const within = (value, size, room) => (room > 0 ? Math.max(0, Math.min(Math.max(0, room - size), value)) : value)
-    const x = within(p.x - drag.grab.x, home.w, g.w)
+    const x = within(p.x - drag.grab.across * home.w, home.w, g.w)
     const y = within(p.y - drag.grab.y, home.h, g.h)
     drag.offset = { x: x - home.x, y: y - home.y }
     card.style.setProperty('transform', `translate(${drag.offset.x}px, ${drag.offset.y}px)`)
   }
 
-  /** Moves the lifted card to the place under the pointer, if that is another one. */
+  /** Moves the lifted card to the place nearest to where it is held, if that is another one. */
   function track() {
-    if (!drag) return
-    const all = cards()
-    const card = all.find((c) => c.getAttribute('data-id') === drag.id)
-    if (!card) return
-    const to = targetIndex(all, card, local(drag.x, drag.y))
-    const from = all.indexOf(card)
-    if (to >= 0 && to !== from) {
-      move(moved(all.map((c) => c.getAttribute('data-id')), drag.id, to))
-    }
+    if (!drag || !cardOf(drag.id)) return
+    const ids = cardsIn(root).map(cardId)
+    const now = ids.indexOf(drag.id)
+    const to = nearestPlace(drag.places, now, local(drag.x, drag.y), drag.grab)
+    if (to !== now) move(moved(ids, drag.id, to))
     follow()
   }
 
@@ -236,7 +278,7 @@ export function createCardDrag({
     if (!card) return
     const home = box(card)
     const p = local(press.x, press.y)
-    drag = { id, pointerId, grab: { x: p.x - home.x, y: p.y - home.y }, x, y, offset: { x: 0, y: 0 } }
+    drag = { id, pointerId, grab: { across: home.w > 0 ? (p.x - home.x) / home.w : 0, y: p.y - home.y }, x, y, offset: { x: 0, y: 0 }, places: [] }
     press = null
     try {
       // The root, which no draw moves: a card that changes place could lose the capture.
@@ -323,11 +365,11 @@ export function createCardDrag({
   function onPointerDown(event) {
     swallow = false
     if (drag || !event.isPrimary || event.button !== 0 || event.ctrlKey || event.metaKey) return
-    const card = event.target instanceof Element ? event.target.closest('.fm-grid [data-action="open"][data-id]') : null
+    const card = event.target instanceof Element ? event.target.closest('[data-grip]')?.closest('[data-move]') : null
     if (!card || !root.contains(card) || !canDrag()) return
     const touch = event.pointerType === 'touch'
     const token = {}
-    press = { id: card.getAttribute('data-id'), pointerId: event.pointerId, touch, x: event.clientX, y: event.clientY, token }
+    press = { id: cardId(card), pointerId: event.pointerId, touch, x: event.clientX, y: event.clientY, token }
     if (touch) {
       later(() => {
         if (press?.token === token && canDrag()) start(press.id, press.pointerId, press.x, press.y)
@@ -396,7 +438,7 @@ export function createCardDrag({
 
   function onDragStart(event) {
     const target = event.target instanceof Element ? event.target : null
-    if (target?.closest('.fm-grid')) event.preventDefault?.()
+    if (target?.closest('[data-grip]')) event.preventDefault?.()
   }
 
   const onBlur = () => finish(false)
@@ -417,15 +459,21 @@ export function createCardDrag({
   return {
     /** The id of the lifted card, or null. */
     dragging: () => drag?.id ?? null,
-    /** After a draw: the lifted card back under the pointer, or the drag called off when its
-     *  card is gone (the machine left the fleet, or the screen changed). */
+    /** After a draw: the lifted card back under the pointer and its places measured again (a card
+     *  may be taller, or gone), or the drag called off when its card is gone (the machine left the
+     *  fleet, or the screen changed). */
     sync() {
       if (!drag) return
-      if (!cardOf(drag.id)) finish(false)
-      else follow()
+      const card = cardOf(drag.id)
+      if (!card) {
+        finish(false)
+        return
+      }
+      drag.places = placesOf(card, cardsIn(root), win)
+      follow()
     },
     /** True for the click a drag's release makes (or a release after Escape called the drag off),
-     *  which must not open the card. A click from the keyboard (`detail` 0) is never one. */
+     *  which must not open or fold the card. A click from the keyboard (`detail` 0) is never one. */
     consumeClick(event) {
       if (!swallow || event?.detail === 0) return false
       swallow = false

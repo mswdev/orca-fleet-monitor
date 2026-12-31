@@ -12,10 +12,12 @@ import type {
   MacSystem,
   MachineState,
   ProcessAvailability,
+  SshView,
   TopProcess
 } from './model.ts'
 import { topWorkspaces } from './parse.ts'
 import { clampPercent } from './sampler.ts'
+import { disksOf, worstDisk } from '../panel/disks.mjs'
 import { t } from '../panel/i18n.mjs'
 
 export type MergeInput = {
@@ -42,12 +44,16 @@ export type MergeInput = {
     /** A Mac reading from one of the last two beacons, marked with its age, shown when the newest
      *  fresh beacon has none (a 1.1 build that drops it on a failed read). Display only. */
     carriedMac?: MacMemory | null
+    /** It came over SSH, not from a plugin's log. */
+    overSsh?: boolean
   } | null
   /** The reading that carries its memory stopped arriving while memory was elevated. */
   lost?: LostReading | null
   health: HealthSettings
   /** RAM used busy threshold, for a machine that reports RAM in use; the default when absent. */
   memoryRules?: MemoryRules
+  /** Whether its disks count towards its health: the person's setting; they do when absent. */
+  diskSpace?: boolean
   topLimit?: number
   /** This computer's platform, which is known before its first sample (only for the local
    *  machine), so it is tagged "This Mac" or "This PC" from the first answer on. */
@@ -60,6 +66,8 @@ export type MergeInput = {
   lastLargest?: { largest: TopProcess; at: number } | null
   /** The version of Orca it runs, from `orca status`; null or absent while not known. */
   orcaVersion?: string | null
+  /** Reading it over SSH; absent where that cannot be offered. */
+  ssh?: SshView | null
 }
 
 /** A last-known largest process older than this is no longer shown. */
@@ -215,7 +223,8 @@ export function mergeMachine(input: MergeInput): MachineState {
       hostname: known?.hostname || null,
       platform: known?.platform || (input.kind === 'local' ? input.platform || null : null),
       arch: known?.arch || null,
-      cpuModel: known?.cpuModel || null,
+      // Node's word where the system gives the CPU no name, as Linux on ARM does.
+      cpuModel: known?.cpuModel === 'unknown' ? null : known?.cpuModel || null,
       cores: known?.cores ?? diag?.host.cores ?? null,
       uptimeSec: local ? local.uptimeSec : fresh ? fresh.uptimeSec : null
     },
@@ -234,7 +243,8 @@ export function mergeMachine(input: MergeInput): MachineState {
       seq: beacon?.latest?.seq ?? null,
       pluginKey: beacon?.pluginKey ?? null,
       remotePlugin: input.kind === 'local' ? 'running' : (beacon?.remotePlugin ?? 'unknown'),
-      ...remoteVersionOf(input.kind === 'local' ? null : (beacon?.latest ?? null))
+      ...remoteVersionOf(input.kind === 'local' ? null : (beacon?.latest ?? null)),
+      ...(beacon?.overSsh ? { overSsh: true as const } : {})
     },
     updatedAt: input.now
   }
@@ -243,7 +253,9 @@ export function mergeMachine(input: MergeInput): MachineState {
   const system = local ? (local.system ?? null) : fresh ? (fresh.system ?? null) : null
   if (system) state.system = system
   state.processes = processAvailability(input, fresh)
-  state.health = assessHealth({ online, cpu, memory }, input.health, input.memoryRules)
+  if (input.ssh) state.ssh = input.ssh
+  const disk = input.diskSpace === false ? null : worstDisk(disksOf(system?.disk, state.host.platform))
+  state.health = assessHealth({ online, cpu, memory, disk }, input.health, input.memoryRules)
   const lost = input.kind === 'remote' ? (input.lost ?? null) : null
   if (lost) {
     state.lost = lost
@@ -323,7 +335,11 @@ export function systemPointOf(system: MacSystem | null | undefined): Partial<His
   put('tx', system.net?.txBytesPerSec)
   put('dr', system.disk?.readBytesPerSec)
   put('dw', system.disk?.writeBytesPerSec)
-  put('gpu', system.gpu?.percent)
+  // Each GPU's by itself where they are told apart, so no chart mixes two GPUs' figures.
+  const devices = system.gpu?.devices
+  const gpus = devices?.flatMap((d): [string, number][] => (d.percent === null ? [] : [[d.id, d.percent]])) ?? []
+  if (gpus.length > 0) out.gpus = Object.fromEntries(gpus)
+  if (!devices) put('gpu', system.gpu?.percent)
   if (system.battery?.present) put('bat', system.battery.percent)
   return out
 }

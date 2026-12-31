@@ -20,7 +20,8 @@
 // has not been judged yet (a read returns every beacon since the last), and each diagnostics answer
 // that a machine's memory comes from. A machine whose memory is elevated is read about every 15 s
 // with no panel open (watch mode); one that stops answering while it is elevated is marked `lost`.
-import type { LostEvent, MemoryReading } from './alerts.ts'
+// The disks in each sample and beacon are handed on with them.
+import type { DisksReading, LostEvent, MemoryReading } from './alerts.ts'
 import {
   assessBeacon,
   BEACON_INTERVAL_MS,
@@ -29,15 +30,17 @@ import {
   readBeaconLog,
   type BeaconTracker
 } from './beacon.ts'
-import { clipText, isPluginKey, TEXT_LIMITS } from './bounds.ts'
+import { clipText, isPluginKey, isSshAddress, TEXT_LIMITS } from './bounds.ts'
 import type { CommandResult, CommandRunner } from './cli.ts'
 import { MAC_FIGURES_MAX_AGE_MS, memoryElevated, memoryReasons, memorySummary, type HealthSettings, type MemoryRules } from './health.ts'
 import { HistoryRing } from './history.ts'
-import { beaconMemoryOf, beaconPoint, historyPointOf, mergeMachine } from './merge.ts'
+import { beaconMemoryOf, beaconPoint, historyPointOf, loadReported, mergeMachine } from './merge.ts'
 import { readProcessLog, type ProcessRecord } from './process-line.ts'
 import { largestProcess } from './processes.ts'
+import { mismatch, type SshLinks, type SshTarget } from './ssh.ts'
+import { disksOf } from '../panel/disks.mjs'
 import { t } from '../panel/i18n.mjs'
-import type { BeaconRecord, DiagnosticsSample, FleetMode, LocalSample, LostReading, MacMemory, MachineState, TopProcess } from './model.ts'
+import type { BeaconRecord, DiagnosticsSample, FleetMode, LocalSample, LostReading, MacMemory, MachineState, MacSystem, SshView, TopProcess } from './model.ts'
 import {
   findPluginKeys,
   parseDiagnostics,
@@ -47,6 +50,7 @@ import {
   parseLogs,
   parseOrcaStatus,
   type Envelope,
+  type EnvironmentEntry,
   type RemotePluginInfo
 } from './parse.ts'
 
@@ -116,7 +120,7 @@ const TICK_GAP_MS = 10_000
  *  beacon looks old until it is read again. */
 export const RESUME_QUIET_MS = 60_000
 
-export type PollerSettings = { fastIntervalMs: number; slowIntervalMs: number; health: HealthSettings; memoryRules?: MemoryRules }
+export type PollerSettings = { fastIntervalMs: number; slowIntervalMs: number; health: HealthSettings; memoryRules?: MemoryRules; diskSpace?: boolean; sshMachines?: Readonly<Record<string, string>> }
 
 export type PollerDeps = {
   run: CommandRunner
@@ -138,11 +142,15 @@ export type PollerDeps = {
    *  before, or a diagnostics answer that its memory comes from. Each is handed on once; re-merges
    *  that bring no new reading do not call it. */
   onMemoryReading?: (reading: MemoryReading) => void
+  /** The disks in one sample of this computer or one beacon not judged before. */
+  onDisksReading?: (reading: DisksReading) => void
   /** The reading that carries a machine's memory stopped arriving while that memory was elevated. */
   onMemoryLost?: (event: LostEvent) => void
   /** This computer's process lists (src/monitor.ts): when the newest was taken (worker clock),
    *  and the process using the most memory, last known, with when its figure was read. */
   localProcesses?: () => { takenAt: number | null; lastLargest: { largest: TopProcess; at: number } | null } | null
+  /** The connections to machines read over SSH; absent where that cannot be offered. */
+  ssh?: Pick<SshLinks, 'keep' | 'retry' | 'view' | 'unchecked' | 'settle'> | null
   log?: (message: string) => void
 }
 
@@ -168,6 +176,9 @@ type Slot = {
   name: string
   kind: 'local' | 'remote'
   runtimeId: string | null
+  /** Its platform and address, where Orca gives them (`orca environment list`). */
+  platform: string | null
+  address: string | null
   busy: boolean
   /** When the call it is busy with started. */
   callStartedAt: number | null
@@ -202,6 +213,11 @@ type Slot = {
   /** The plugin key `latest` was read from: the copy that wrote it, which the key being read
    *  now need not be (the plugin list changed and the next copy's log is not read yet). */
   latestKey: string | null
+  /** `latest` came over SSH (src/ssh.ts), not from a plugin's log. */
+  overSsh: boolean
+  /** Its last readings of its own came over SSH, though none may be coming now (paused): what
+   *  Disconnect ends. */
+  sshRead: boolean
   tracker: BeaconTracker
   beaconFresh: boolean
   beaconAge: number | null
@@ -275,7 +291,7 @@ export class FleetPoller {
   constructor(deps: PollerDeps, settings: PollerSettings) {
     this.deps = deps
     this.settings = settings
-    const local = this.newSlot(LOCAL_ID, deps.localName(), 'local', null)
+    const local = this.newSlot({ id: LOCAL_ID, name: deps.localName(), runtimeId: null, platform: null, address: null })
     this.slots.set(LOCAL_ID, local)
   }
 
@@ -410,6 +426,7 @@ export class FleetPoller {
     if (this.lastTickAt !== null && now - this.lastTickAt > TICK_GAP_MS) this.resumedAt = now
     this.lastTickAt = now
     for (const slot of [...this.slots.values()]) this.reassessBeacon(slot, now)
+    this.keepSsh(now)
     const fast = this.mode(now) === 'fast'
     if (!fast && this.deps.idleWhenSlow?.()) return
     if (!this.envBusy && now >= this.envDue && this.hasRoom('main')) {
@@ -563,10 +580,9 @@ export class FleetPoller {
       for (const entry of list) {
         const slot = this.slots.get(entry.id)
         if (slot) {
-          slot.name = entry.name
-          slot.runtimeId = entry.runtimeId
+          Object.assign(slot, entry)
         } else {
-          this.slots.set(entry.id, this.newSlot(entry.id, entry.name, 'remote', entry.runtimeId))
+          this.slots.set(entry.id, this.newSlot(entry))
         }
       }
       this.envDue = done + (this.mode(done) === 'fast' ? 30_000 : Math.max(60_000, this.settings.slowIntervalMs))
@@ -623,7 +639,8 @@ export class FleetPoller {
    * A machine's beacon went stale (or a call to it failed just after this desktop woke): whether
    * it stopped answering, or only its readings stopped, or nothing stopped and this desktop merely
    * had not asked, is decided by the next call to it that ends. A failed call: it stopped
-   * answering. A log read that still finds the beacon stale: its readings stopped. A fresh beacon:
+   * answering. A log read that still finds the beacon stale: its readings stopped (over SSH, where
+   * nothing has to be asked for, any call that works shows that). A fresh beacon:
    * nothing stopped. Any other call that worked leaves it to the next log read. Until this desktop
    * has been awake for RESUME_QUIET_MS, nothing is decided.
    */
@@ -638,7 +655,7 @@ export class FleetPoller {
     if (this.resuming(now)) return
     let how: LostReading['how'] | null = null
     if (slot.callFailed || slot.status !== 'online') how = 'unanswered'
-    else if (feed === 'beacon') how = 'stale'
+    else if (feed === 'beacon' || slot.overSsh) how = 'stale'
     if (!how) return
     slot.lostPending = null
     this.noteLost(slot, how, before, now)
@@ -750,6 +767,8 @@ export class FleetPoller {
     this.remerge(slot, slot.kind === 'remote' && !slot.beaconFresh)
     if (slot.kind === 'remote') this.diagReading(slot)
     this.changed()
+    const first = this.deps.ssh?.unchecked(slot.id)
+    if (first) this.deps.ssh?.settle(slot.id, mismatch(first, sample.host, slot.platform))
   }
 
   private async readPluginKeys(slot: Slot): Promise<void> {
@@ -775,17 +794,21 @@ export class FleetPoller {
       slot.beaconSeen = false
       slot.due.beacon = Math.min(slot.due.beacon, now)
     }
-    if (info.keys.length === 0) {
-      slot.latest = null
-      slot.latestKey = null
-      slot.beaconFresh = false
-      slot.beaconAge = null
-      slot.processes = null
-      slot.lastLargest = null
-    }
+    if (info.keys.length === 0 && !slot.overSsh) this.clearBeacon(slot)
     slot.due.keys = now + PLUGIN_LIST_INTERVAL_MS
     this.remerge(slot, false)
     this.changed()
+  }
+
+  /** Forgets a machine's beacons: nothing that writes them is read there any more. */
+  private clearBeacon(slot: Slot): void {
+    slot.latest = null
+    slot.latestKey = null
+    slot.overSsh = false
+    slot.beaconFresh = false
+    slot.beaconAge = null
+    slot.processes = null
+    slot.lastLargest = null
   }
 
   /** Which version of Orca the machine runs. A failed read keeps the last version known and is
@@ -840,23 +863,7 @@ export class FleetPoller {
     slot.logReadAt = now
     slot.logPlannedAt = slot.due.beacon
     slot.latencyMs = result.durationMs
-    const { records, latest } = readBeaconLog(logs.lines)
-    const remoteNow = slot.offsetMs === null ? null : now + slot.offsetMs
-    // Judged strictly, as read: within three intervals on the remote clock, and still moving.
-    const moved = latest !== null && slot.tracker.run === latest.run && slot.tracker.seq !== null && latest.seq > slot.tracker.seq
-    const assessed = assessBeacon(latest, slot.tracker, { localNow: now, remoteNow })
-    if (moved && assessed.clockStale) {
-      // Its sequence moved on since the last read, yet its clock calls the beacon old: that clock
-      // was set back. Measure the remote clock again now rather than at the next diagnostics.
-      slot.due.diag = Math.min(slot.due.diag, now)
-    }
-    const wasFresh = slot.beaconFresh
-    slot.tracker = assessed.tracker
-    slot.latest = latest
-    slot.latestKey = latest ? key : null
-    slot.beaconFresh = assessed.fresh
-    slot.beaconAge = assessed.ageMs
-    if (assessed.fresh) {
+    if (this.takeLines(slot, logs.lines, key, now)) {
       slot.quietReads = 0
     } else {
       slot.quietReads += 1
@@ -869,6 +876,36 @@ export class FleetPoller {
         slot.beaconSeen = false
       }
     }
+  }
+
+  /**
+   * What a machine wrote of itself since it was last read: the whole log of the plugin copy `key`,
+   * or, with null, the lines that came over SSH. Every beacon is judged, shown, recorded and
+   * handed on for alerts here, whichever way it came. True when the newest is current.
+   */
+  private takeLines(slot: Slot, lines: readonly unknown[], key: string | null, now: number): boolean {
+    const { records, latest } = readBeaconLog(lines)
+    const remoteNow = slot.offsetMs === null ? null : now + slot.offsetMs
+    // A machine read both ways: its own plugin comes first for as long as its beacon is current.
+    if (slot.beaconFresh && slot.overSsh !== (key === null)) {
+      if (key === null || !assessBeacon(latest, emptyTracker(), { localNow: now, remoteNow }).fresh) return false
+    }
+    // Judged strictly, as read: within three intervals on the remote clock, and still moving.
+    const moved = latest !== null && slot.tracker.run === latest.run && slot.tracker.seq !== null && latest.seq > slot.tracker.seq
+    const assessed = assessBeacon(latest, slot.tracker, { localNow: now, remoteNow })
+    if (moved && assessed.clockStale) {
+      // Its sequence moved on since the last read, yet its clock calls the beacon old: that clock
+      // was set back. Measure the remote clock again now rather than at the next diagnostics.
+      slot.due.diag = Math.min(slot.due.diag, now)
+    }
+    const wasFresh = slot.beaconFresh
+    slot.tracker = assessed.tracker
+    slot.latest = latest
+    slot.latestKey = latest ? key : null
+    slot.overSsh = key === null
+    slot.sshRead = slot.overSsh
+    slot.beaconFresh = assessed.fresh
+    slot.beaconAge = assessed.ageMs
     // A beacon without a Mac reading (a 1.1 build that drops it on a failed read) shows the one
     // from up to two beacons before, marked with its age. Display only: alerts judge each beacon.
     slot.carriedMac = null
@@ -893,10 +930,11 @@ export class FleetPoller {
       slot.lostDiagSince = null
     }
     if (latest && assessed.fresh && slot.offsetMs !== null) this.recordBeacons(slot, records, latest, now)
-    this.takeProcessLine(slot, logs.lines, latest, now)
+    this.takeProcessLine(slot, lines, latest, now)
     this.remerge(slot, assessed.fresh && assessed.advanced)
     if (latest) this.judgeBeacons(slot, records, latest, now)
     this.changed()
+    return assessed.fresh
   }
 
   /**
@@ -952,21 +990,28 @@ export class FleetPoller {
       if (first && remoteNow === null) continue // how old this log is cannot be told
       const age = remoteNow === null ? latest.t - r.t : remoteNow - r.t
       if (age > (first ? FIRST_JUDGE_MS : JUDGE_BACKLOG_MS)) continue
-      const reading = this.beaconReading(slot, r, offset, now)
+      const at = offset === null ? now : Math.min(now, r.t - offset)
+      const reading = this.beaconReading(slot, r, at)
       if (reading) this.deps.onMemoryReading?.(reading)
+      this.disksReading(slot, r.system, r.platform, at)
     }
   }
 
   /** One beacon as a memory reading. Without a Mac reading it says nothing on a Mac that reports
    *  its own, and is no reading at all elsewhere (its memory comes from diagnostics). A kernel
    *  level carried over a failed read was judged when it was read, so it says nothing either. */
-  private beaconReading(slot: Slot, r: BeaconRecord, offset: number | null, now: number): MemoryReading | null {
-    const at = offset === null ? now : Math.min(now, r.t - offset)
+  private beaconReading(slot: Slot, r: BeaconRecord, at: number): MemoryReading | null {
     const base = { id: slot.id, name: slot.name, at }
     const memory = beaconMemoryOf(r, slot.diag)
     if (!memory) return slot.ownReadings && r.run === slot.ownRun ? { ...base, level: null, memory: null } : null
     const carried = memory.mac?.pressureAgeMs !== undefined
     return { ...base, level: carried ? null : this.levelOf(memory), memory }
+  }
+
+  /** The disks one sample or beacon has, if any. */
+  private disksReading(slot: Slot, system: MacSystem | null | undefined, platform: string | null, at: number): void {
+    const disks = disksOf(system?.disk, platform)
+    if (disks.length > 0) this.deps.onDisksReading?.({ id: slot.id, name: slot.name, at, disks })
   }
 
   /** The newest diagnostics as a memory reading, once, when the machine's memory comes from them.
@@ -1098,12 +1143,13 @@ export class FleetPoller {
    * - while that read waits for a free slot, because a round of reads takes longer than the
    *   interval (up to `MAX_QUEUE_WAIT_MS`);
    * - but not while a call to that machine runs: from when it started, its time counts.
-   * None after a failed or timed-out call to that machine, so readings that stopped arriving are
-   * never shown as live: in fast mode at 5 s, a machine whose log fails or hangs, or whose beacon
-   * stops moving, is back on the basic tier within about 20 s of its last good read.
+   * None over SSH, where beacons come unasked, nor after a failed or timed-out call to that
+   * machine, so readings that stopped arriving are never shown as live: in fast mode at 5 s, a
+   * machine whose log fails or hangs, or whose beacon stops moving, is back on the basic tier
+   * within about 20 s of its last good read.
    */
   private beaconAllowance(slot: Slot, now: number): number {
-    if (slot.callFailed || slot.logFailures > 0 || slot.logReadAt === null || slot.logPlannedAt === null) return 0
+    if (slot.overSsh || slot.callFailed || slot.logFailures > 0 || slot.logReadAt === null || slot.logPlannedAt === null) return 0
     const due = Math.min(slot.due.beacon, slot.logPlannedAt)
     let askedAt: number
     if (now < due) askedAt = due
@@ -1123,13 +1169,12 @@ export class FleetPoller {
 
   // --- state ----------------------------------------------------------------------------------
 
-  private newSlot(id: string, name: string, kind: 'local' | 'remote', runtimeId: string | null): Slot {
+  private newSlot(entry: EnvironmentEntry): Slot {
     const now = this.deps.now()
+    const kind = entry.id === LOCAL_ID ? 'local' : 'remote'
     const slot: Slot = {
-      id,
-      name,
+      ...entry,
       kind,
-      runtimeId,
       busy: false,
       callStartedAt: null,
       callFailed: false,
@@ -1152,6 +1197,8 @@ export class FleetPoller {
       logPlannedAt: null,
       latest: null,
       latestKey: null,
+      overSsh: false,
+      sshRead: false,
       tracker: emptyTracker(),
       beaconFresh: false,
       beaconAge: null,
@@ -1221,16 +1268,19 @@ export class FleetPoller {
               pluginKey: slot.latest ? slot.latestKey : (slot.plugin?.keys[slot.keyIndex % Math.max(1, slot.plugin.keys.length)] ?? null),
               remotePlugin: slot.plugin?.state ?? 'unknown',
               logRead: slot.logReadAt !== null,
-              carriedMac: slot.carriedMac
+              carriedMac: slot.carriedMac,
+              overSsh: slot.overSsh
             }
           : null,
       lost: slot.lost,
       health: this.settings.health,
       memoryRules: this.settings.memoryRules,
+      diskSpace: this.settings.diskSpace,
       platform: slot.kind === 'local' ? (this.deps.localPlatform ?? null) : null,
       processLine: slot.kind === 'local' ? this.localProcessList() : slot.processes ? { takenAt: slot.processes.takenAt } : null,
       lastLargest: slot.kind === 'local' ? (this.localProcessesNow()?.lastLargest ?? null) : slot.lastLargest,
-      orcaVersion: slot.orcaVersion
+      orcaVersion: slot.orcaVersion,
+      ssh: slot.kind === 'remote' ? this.sshView(slot) : null
     })
     // Watch mode follows the last reading; offline, it keeps what it was.
     if (slot.state.online) slot.watch = this.elevated(slot.state)
@@ -1239,10 +1289,25 @@ export class FleetPoller {
       if (point) slot.history.add(point, now, Math.min(1_000, this.settings.fastIntervalMs / 2))
       // This computer's memory reading arrives with each sample (a remote's, with each beacon and
       // diagnostics read: judgeBeacons, diagReading).
-      if (slot.kind === 'local') this.localReading(slot, now)
+      if (slot.kind === 'local') {
+        this.localReading(slot, now)
+        this.disksReading(slot, slot.state.system, slot.state.host.platform, now)
+      }
     }
     if (!wasWatched && slot.watch) this.hurryAlertFeed(slot, now)
     slot.history.trim(now)
+  }
+
+  private sshView(slot: Slot): SshView | null {
+    if (!this.deps.ssh) return null
+    const suggested = slot.address ?? (isSshAddress(slot.name) ? slot.name : '')
+    return { address: this.settings.sshMachines?.[slot.id] ?? null, suggested, ...this.deps.ssh.view(slot.id), ...(this.isWindows(slot) ? { windows: true } : {}) }
+  }
+
+  /** Whether a machine that may not have sent anything yet is a Windows one. */
+  private isWindows(slot: Slot): boolean {
+    const platform = slot.platform ?? slot.latest?.platform ?? null
+    return platform ? platform === 'win32' : slot.diag !== null && !loadReported(slot.diag.host)
   }
 
   /** Memory just became elevated: with no panel open, the read that carries it comes about every
@@ -1265,6 +1330,61 @@ export class FleetPoller {
   private localProcessList(): { takenAt: number | null } | null {
     const local = this.localProcessesNow()
     return local && local.takenAt !== null ? { takenAt: local.takenAt } : null
+  }
+
+  /** Which machines to read over SSH now: those a person gave an address for, while they answer
+   *  Orca and are read at all, and only while their own plugin has nothing current to say. */
+  private keepSsh(now: number): void {
+    const { ssh } = this.deps
+    if (!ssh) return
+    const reading = this.mode(now) === 'fast' || !this.deps.idleWhenSlow?.()
+    const wanted = new Map<string, SshTarget>()
+    for (const slot of this.slots.values()) {
+      const saved = this.settings.sshMachines?.[slot.id]
+      const address = reading ? saved : undefined
+      if (address && slot.status === 'online' && (slot.overSsh || !slot.beaconFresh)) {
+        wanted.set(slot.id, { address, windows: this.isWindows(slot) })
+      } else if (!address && (slot.overSsh || (!saved && slot.sshRead))) {
+        // Closed on purpose: its readings end here, and are not missed.
+        this.clearBeacon(slot)
+        slot.lostPending = null
+        // Disconnected, and not only paused: nor are those that had stopped before. One that stopped
+        // answering Orca itself still has.
+        if (!saved) {
+          Object.assign(slot, { sshRead: false, ownReadings: false, ownRun: null })
+          if (slot.lost?.how === 'stale') Object.assign(slot, { lost: null, lostDiagSince: null })
+        }
+        this.remerge(slot, false)
+        this.changed()
+      }
+    }
+    ssh.keep(wanted)
+  }
+
+  /** "Connect" pressed again: tries the machine now, whatever went wrong before. `trust` is the
+   *  key a person was shown and said to trust. */
+  retrySsh(id: string, trust: string): void {
+    this.deps.ssh?.retry(id, trust)
+    this.tick()
+    this.onSshChange(id)
+  }
+
+  /** A connection's state changed. Its first beacon waits to be compared with what Orca says of
+   *  the machine, which is read for that now. */
+  onSshChange(id: string): void {
+    const slot = this.slots.get(id)
+    if (!slot) return
+    const now = this.deps.now()
+    if (this.deps.ssh?.unchecked(id)) slot.due.diag = Math.min(slot.due.diag, now)
+    this.remerge(slot, false)
+    this.changed()
+  }
+
+  /** New lines from a machine read over SSH. */
+  onSshLines(id: string, lines: readonly unknown[]): void {
+    const slot = this.slots.get(id)
+    if (!slot || this.stopped) return
+    this.takeLines(slot, lines, null, this.deps.now())
   }
 
   /** This computer read its process list: its largest process may have changed. */

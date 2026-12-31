@@ -36,6 +36,15 @@ export function neutralizeBidi(text: string): string {
   return text.replace(BIDI_CONTROLS, '�')
 }
 
+/** Control characters (C0, DEL, C1) and the Unicode line and paragraph separators. */
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g
+
+/** Text from another machine made fit for one line of a notification or the log: controls and
+ *  line breaks become spaces, runs of space one, bidirectional controls U+FFFD. */
+export function oneLine(text: string): string {
+  return neutralizeBidi(text.replace(CONTROLS, ' ')).replace(/\s+/g, ' ').trim()
+}
+
 /** `value` when it is a string, with bidirectional controls neutralized, cut to `max` characters
  *  without splitting a surrogate pair. */
 export function clipText(value: unknown, max: number, fallback = ''): string {
@@ -91,6 +100,13 @@ export function isPluginVersion(value: unknown): value is string {
  *  not starting with `-`. Orca makes these ids itself (UUIDs) when a server is paired. */
 export function isEnvironmentId(id: unknown): id is string {
   return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)
+}
+
+/** An address Fleet Monitor will pass to `ssh`: a host or a Host alias, `user@host`, or `ssh://user@host:port`.
+ *  Nothing that could read as an option or as more than one argument, nor what a shell acts on:
+ *  an older ssh hands the host to a person's own ProxyCommand through one. */
+export function isSshAddress(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 255 && /^(?!-)[^\s\p{C}'"`\\$;&|<>(){}*?!]+$/u.test(value)
 }
 
 export type PlainJson = null | boolean | number | string | PlainJson[] | { [key: string]: PlainJson }

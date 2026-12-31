@@ -1,6 +1,6 @@
 // Motion besides the charts (chart-view.mjs): a figure counts to its new reading rather than
 // jumping, and a row that changes place (a workspace or a process re-sorted, a machine's card
-// moved in the overview's grid) slides there.
+// or a section of its page moved) slides there.
 //
 // Both work around morphing: measure() runs before a draw and settle() after it. Morphing writes
 // every figure's final text; a figure still counting is written over on the next frame, so a
@@ -21,8 +21,14 @@ export function createMotion({ frame = null, clock = () => Date.now(), motion = 
   /** Figures counting: element → { from, to, t0 }. */
   const counting = new Map()
   let scheduled = false
-  /** Rows' places before this draw: data-key → { left, top }. */
+  /** Rows' places before this draw: element → { left, top }. */
   let before = null
+  /** Where a row is in its list: a section that slides takes the rows in it along. */
+  function placeOf(el) {
+    const row = el.getBoundingClientRect()
+    const list = el.parentNode.getBoundingClientRect()
+    return { left: row.left - list.left, top: row.top - list.top }
+  }
 
   const canMove = () => typeof frame === 'function' && motion() && !hidden()
 
@@ -63,19 +69,14 @@ export function createMotion({ frame = null, clock = () => Date.now(), motion = 
   }
 
   return {
-    /** Before a draw: where each sliding row is. */
-    measure(root) {
+    /** Before a draw: where each row that slides is. The sections of a machine's page do only when
+     *  the draw moves one of them (`moving`): one that folds makes room for the rest at once. */
+    measure(root, { moving = false } = {}) {
       before = null
       if (!canMove()) return
-      const rows = root.querySelectorAll('[data-flip]')
-      if (rows.length > MAX_SLIDING) return
-      for (const el of rows) {
-        const key = el.getAttribute('data-key')
-        if (key === null || typeof el.getBoundingClientRect !== 'function') continue
-        before ??= new Map()
-        const { left, top } = el.getBoundingClientRect()
-        before.set(key, { left, top })
-      }
+      const rows = [...root.querySelectorAll(moving ? '[data-flip], [data-move]' : '[data-flip]')].filter((el) => !el.hasAttribute('data-dragging'))
+      if (rows.length > MAX_SLIDING || typeof root.getBoundingClientRect !== 'function') return
+      before = new Map(rows.map((el) => [el, placeOf(el)]))
     },
     /** After a draw: figures count from what was on screen, and rows slide from where they were.
      *  `moved` is false when the draw changed screens, where nothing should slide. */
@@ -109,14 +110,13 @@ export function createMotion({ frame = null, clock = () => Date.now(), motion = 
       const places = before
       before = null
       if (!places || !moved || !on) return
-      for (const el of root.querySelectorAll('[data-flip]')) {
-        const from = places.get(el.getAttribute('data-key'))
-        if (from === undefined || typeof el.animate !== 'function') continue
-        const now = el.getBoundingClientRect()
+      for (const [el, from] of places) {
+        if (!el.isConnected || typeof el.animate !== 'function') continue
+        const now = placeOf(el)
         const dx = from.left - now.left
         const dy = from.top - now.top
         if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue
-        // A row in a list moves only up or down; a card in a grid may change column too.
+        // A row in a list moves only up or down; a card or a section may change column too.
         const transform = Math.abs(dx) < 1 ? `translateY(${dy}px)` : `translate(${dx}px, ${dy}px)`
         el.animate([{ transform }, { transform: 'none' }], { duration: SLIDE_MS, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' })
       }

@@ -2,9 +2,11 @@
 // round trip, hostile values, how a line too long sheds them, and 1.0.0 / 1.1.0 both ways.
 import { assert, describe, test } from 'orca/testing'
 import { BEACON_PREFIX, decodeBeacon, encodeBeacon } from '../src/beacon.ts'
-import type { MacSystem } from '../src/model.ts'
+import { gpuDevice } from '../src/mac-system.ts'
+import type { GpuDevice, MacSystem } from '../src/model.ts'
 import * as v100 from './fixtures/beacon-1.0.0.ts'
 import * as v110 from './fixtures/beacon-1.1.0.ts'
+import * as v161 from './fixtures/beacon-1.6.1.ts'
 import { localSample, macMemory } from './helpers.ts'
 
 const meta = { run: 'run-a', seq: 7, intervalMs: 5_000 }
@@ -155,5 +157,68 @@ describe('the 1.5 key: temperatures', () => {
     assert.equal(decodeBeacon(encodeBeacon(localSample({ system: HOT }), meta, room)!)!.system, undefined)
     const line = encodeBeacon(localSample({ system: HOT }), meta)!
     for (const old of [v100, v110]) assert.equal(old.decodeBeacon(line)!.memTotal, localSample().memory.total)
+  })
+})
+
+describe('the 1.7 key: each GPU', () => {
+  const gb = 2 ** 30
+  const A6000 = gpuDevice('0000:01:00.0', { name: 'NVIDIA RTX A6000', percent: 97, memUsedBytes: 41 * gb, memTotalBytes: 48 * gb, tempC: 84, powerW: 296.4, powerLimitW: 300 })
+  const M1 = gpuDevice('0x100000b38', { name: 'Apple M1 Max', percent: 12, memUsedBytes: 1.5 * gb, powerW: 3.2, clockMhz: 648, cores: 32 })
+  const withGpus = (...devices: GpuDevice[]): MacSystem => ({ ...SYSTEM, gpu: { percent: Math.max(...devices.map((d) => d.percent ?? 0)), devices, ageMs: 10_000 }, temp: { cpuC: 60, gpuC: 84 } })
+  const line = (system: MacSystem, max?: number) => encodeBeacon(localSample({ system }), meta, max)!
+  const wireOf = (text: string) => JSON.parse(text.slice(BEACON_PREFIX.length)) as Record<string, unknown>
+  const raw = (gd: unknown, gp: unknown = undefined) => decodeBeacon(`${BEACON_PREFIX}${JSON.stringify({ ...wireOf(line(SYSTEM)), gp, gd })}`)!.system!.gpu
+  /** `n` GPUs whose every figure is as long as it can be. */
+  const many = (n: number) => Array.from({ length: n }, (_, i) => ({ ...A6000, id: `0000:${(i + 16).toString(16)}:00.0`, name: `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation ${i}`, clockMhz: 2_100, cores: 24_064 }))
+
+  test('round-trip: a row each, nulls at the end left off', () => {
+    const system = withGpus(A6000, M1, gpuDevice('0000:03:00.0', { percent: 4 }))
+    assert.deepEqual(decodeBeacon(line(system))!.system, system)
+    assert.deepEqual(wireOf(line(system)).gd, [
+      ['0000:01:00.0', 'NVIDIA RTX A6000', 97, 41 * 1024, 48 * 1024, 84, 296.4, 300],
+      ['0x100000b38', 'Apple M1 Max', 12, 1536, null, null, 3.2, null, 648, 32],
+      ['0000:03:00.0', null, 4]
+    ])
+    const silent: MacSystem = { ...SYSTEM, gpu: { percent: null, devices: [gpuDevice('0000:00:09.0', { name: 'NVIDIA H100 80GB HBM3', tempC: 33 })], ageMs: 5_000 } }
+    assert.deepEqual(decodeBeacon(line(silent))!.system, silent, 'none says how busy it is')
+    assert.equal('gd' in wireOf(line(SYSTEM)), false, 'absent where only the one figure is known')
+  })
+
+  test('1.6 reads the busiest and the hottest from it as before; this version reads 1.6, with no list', () => {
+    const system = withGpus(A6000, M1)
+    const old = v161.decodeBeacon(line(system))!.system!
+    assert.deepEqual(old, { ...system, gpu: { percent: 97, ageMs: 10_000 } })
+    for (const older of [v100, v110]) assert.equal(older.decodeBeacon(line(system))!.memTotal, localSample().memory.total)
+    const back = decodeBeacon(v161.encodeBeacon(localSample({ system: { ...SYSTEM, temp: { cpuC: 60, gpuC: 84 } } }), meta)!)!
+    assert.deepEqual(back.system!.gpu, { percent: 12, ageMs: 10_000 })
+    assert.deepEqual(back, v161.decodeBeacon(v161.encodeBeacon(localSample({ system: { ...SYSTEM, temp: { cpuC: 60, gpuC: 84 } } }), meta)!))
+    const silent: MacSystem = { ...SYSTEM, gpu: { percent: null, devices: [gpuDevice('0000:00:09.0', { tempC: 33 })], ageMs: 5_000 } }
+    assert.equal(v161.decodeBeacon(line(silent))!.system!.gpu, null, 'and takes a machine whose GPUs give no use for one without')
+  })
+
+  test('hostile rows are bounded or dropped; what a later version adds at the end is passed over', () => {
+    const only = (row: unknown) => raw([row])?.devices?.[0]
+    assert.deepEqual(only(['0000:01:00.0', 'A\u202eB', 101, -1, 2 ** 40, 300, 1e6, 0, 'fast', 0]), gpuDevice('0000:01:00.0', { name: only(['0x1', 'A\u202eB'])!.name }))
+    assert.equal(only(['0x1', 'A\u202eB'])!.name!.includes('\u202e'), false)
+    assert.equal(only(['0x1', 'n'.repeat(500)])!.name!.length, 48)
+    assert.equal(only(['0x1', null, null, 2_048, 1_024])!.memUsedBytes, null, 'more used than there is')
+    assert.deepEqual(only(['0x1', 'X', 5, 1, 2, 40, 6, 7, 8, 9, 'new', { more: 1 }]), gpuDevice('0x1', { name: 'X', percent: 5, memUsedBytes: 2 ** 20, memTotalBytes: 2 ** 21, tempC: 40, powerW: 6, powerLimitW: 7, clockMhz: 8, cores: 9 }))
+    for (const id of ['__proto__', 'constructor', '', 7, null]) assert.equal(raw([[id, 'X', 5]]), null, String(id))
+    for (const gd of ['x', {}, [], [7, null, 'x', {}]]) assert.equal(raw(gd), null, JSON.stringify(gd))
+    assert.deepEqual(raw([['0x1', 'X', 5], ['0x1', 'Y', 9]])!.devices!.map((d) => d.name), ['X'], 'an id only once')
+    assert.equal(raw(Array.from({ length: 40 }, (_, i) => [`0x${i}`, null, 1]))!.devices!.length, 16)
+    assert.deepEqual(raw([['0x1', 'X', 5]], { u: 'x' }), { percent: null, devices: [gpuDevice('0x1', { name: 'X', percent: 5 })] })
+  })
+
+  test("a line too long sheds the GPUs' names first, then the list, before anything there was already", () => {
+    const system = withGpus(...many(16))
+    const whole = line(system)
+    assert.ok(whole.length < 3_000, `${whole.length} characters for 16 GPUs`)
+    const unnamed = decodeBeacon(line(system, whole.length - 1))!
+    assert.deepEqual(unnamed.system!.gpu!.devices, system.gpu!.devices!.map((d) => ({ ...d, name: null })))
+    const single = decodeBeacon(line(system, 1_000))!
+    assert.deepEqual(single.system!.gpu, { percent: 97, ageMs: 10_000 }, 'the one figure stays')
+    assert.notEqual(single.perCore, null)
+    assert.deepEqual({ ...single.system, gpu: null }, { ...system, gpu: null })
   })
 })

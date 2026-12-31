@@ -3,14 +3,21 @@ import { assert, describe, test } from 'orca/testing'
 import type { ExecFile, ExecResult } from '../src/mac-memory.ts'
 import {
   diskSpaceOf,
+  gpuDevice,
+  gpuMemory,
+  gpuPowerBetween,
+  isGpuId,
   isInterfaceName,
+  MAC_GPU_SCRIPT,
   MAC_TEMP_SCRIPT,
   MacSystemReader,
   OSASCRIPT_PATH,
   parseDefaultRoute,
   parseMacTemps,
   parseDiskStats,
-  parseGpu,
+  parseGpuClocks,
+  parseGpuCounters,
+  parseGpus,
   parseNetstat,
   parsePmset,
   SMC_KEYS,
@@ -21,6 +28,7 @@ import {
   TEMP_RETRY_MS,
   TEMP_TRIES
 } from '../src/mac-system.ts'
+import { fixtureText } from './helpers.ts'
 
 const NETSTAT_HEAD = 'Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll'
 const netstat = (iface: string, rx: number, tx: number, address = '02:00:00:00:00:01'): string =>
@@ -43,6 +51,9 @@ const gpus = (...percents: (number | string)[]): string =>
   percents
     .map((p, i) => `+-o AGXAcceleratorExample  <class AGXAcceleratorExample, id 0x1000${i}, registered>\n      "PerformanceStatistics" = {"Tiler Utilization %"=3,"Device Utilization %"=${p},"Renderer Utilization %"=2}`)
     .join('\n')
+
+/** An M1 Max's own "perf-states": the GPU off, its six clocks, and the same again for each further part. */
+const M1_MAX_CLOCKS = 'AAAAAJABAAAAniwXbQIAAIDF9xyGAgAAALKfJp8CAAAAPFkuyAIAAACL7zkHAwAAAGQ/TX0DAAAAAAAAkAEAAACeLBdxAgAAgMX3HIYCAAAAsp8mowIAAAA8WS7OAgAAAIvvOQoDAAAAZD9NfQMAAAAAAACQAQAAAJ4sF3ECAACAxfcchgIAAACynyajAgAAADxZLs4CAAAAi+85EAMAAABkP02NAwAAAAAAAJABAAAAniwXcQIAAIDF9xyGAgAAALKfJqMCAAAAPFkuzgIAAACL7zkQAwAAAGQ/TYoDAAA='
 
 describe('parsers', () => {
   test('the default route names its interface, and only a plain one', () => {
@@ -79,12 +90,50 @@ describe('parsers', () => {
     assert.equal(parseDiskStats(null), null)
   })
 
-  test('ioreg GPU: the busiest one, 0 to 100 only', () => {
-    assert.equal(parseGpu(gpus(12)), 12)
-    assert.equal(parseGpu(gpus(4, 37)), 37)
-    assert.equal(parseGpu(gpus(250)), null)
-    assert.equal(parseGpu('+-o IntelAccelerator <class IntelAccelerator, id 0x2>\n      "PerformanceStatistics" = {"GPU Core Utilization"=5}'), null)
-    assert.equal(parseGpu(''), null)
+  test('ioreg GPU: each one, 0 to 100 only; one that says nothing is not listed', () => {
+    assert.deepEqual(parseGpus(fixtureText('ioreg-gpu-m1-max.txt')), [gpuDevice('0x100000b38', { name: 'Apple M1 Max', cores: 32, percent: 1, memUsedBytes: 235_847_680 })])
+    assert.deepEqual(parseGpus(gpus(4, 37)).map((d) => [d.id, d.percent]), [['0x10000', 4], ['0x10001', 37]])
+    assert.deepEqual(parseGpus(gpus(250)), [])
+    assert.deepEqual(parseGpus('+-o IntelAccelerator <class IntelAccelerator, id 0x2>\n      "PerformanceStatistics" = {"GPU Core Utilization"=5}'), [])
+    assert.deepEqual(parseGpus(''), [])
+    assert.deepEqual(parseGpus(null), [])
+  })
+
+  test("a GPU's id is one Fleet Monitor writes, never a name every object has", () => {
+    for (const id of ['0000:01:00.0', '10000:e1:00.0', '0x1c2f3', '0x100000b38']) assert.equal(isGpuId(id), true, id)
+    for (const id of ['', 'constructor', '__proto__', 'card0', '0000:3D:00.0', '0'.repeat(33), 7, null]) assert.equal(isGpuId(id), false, String(id))
+  })
+
+  test("a GPU's memory: both figures or neither, and none for a small slice of the computer's", () => {
+    const gb = 2 ** 30
+    assert.deepEqual(gpuMemory(5 * gb, 24 * gb), { memUsedBytes: 5 * gb, memTotalBytes: 24 * gb })
+    for (const [used, total] of [[25 * gb, 24 * gb], [null, 24 * gb], [gb, null], [0.4 * gb, 0.5 * gb]] as const) assert.deepEqual(gpuMemory(used, total), { memUsedBytes: null, memTotalBytes: null })
+  })
+
+  test('GPU clocks: one for each state, slowest first, of the first die', () => {
+    assert.deepEqual(parseGpuClocks(M1_MAX_CLOCKS), [389, 486, 648, 778, 972, 1296])
+    // Another die's straight after, with no zero between.
+    const table = Buffer.alloc(8 * 5)
+    ;[0, 338, 618, 338, 618].forEach((mhz, i) => table.writeUInt32LE(mhz * 1e6, i * 8))
+    assert.deepEqual(parseGpuClocks(table.toString('base64')), [338, 618])
+    assert.deepEqual(parseGpuClocks(''), [])
+  })
+
+  test('GPU power and clock: means between two readings of the counters, or nothing', () => {
+    const at = (t: number, e: unknown, s: unknown, u = 'nJ') => parseGpuCounters(JSON.stringify({ t, e, u, s }))!
+    const clocks = parseGpuClocks(M1_MAX_CLOCKS)
+    const before = at(1_000, 19_322_645_354_750, [['OFF', 900], ['P1', 100], ['P2', 0], ['P3', 0], ['P7', 0]])
+    const later = (s: unknown, e: unknown = 19_322_645_354_750 + 60 * 12.34e9, t = 1_060) => gpuPowerBetween(before, at(t, e, s), clocks)
+    assert.deepEqual(later([['OFF', 1_000], ['P1', 200], ['P2', 0], ['P3', 300], ['P7', 0]]), { powerW: 12.3, clockMhz: 583 }, '100 at 389 MHz and 300 at 648')
+    assert.deepEqual(later([['OFF', 1_900], ['P1', 100]], 19_322_645_354_750), { powerW: 0, clockMhz: null }, 'off throughout: no power, and no clock to speak of')
+    assert.equal(later([['OFF', 1_000], ['P1', 200], ['P7', 50]]).clockMhz, null, 'a state whose clock is not known')
+    assert.equal(later([['OFF', 1_000], ['P1', 50]]).clockMhz, null, 'a counter that went back')
+    assert.equal(later([], 5).powerW, null)
+    assert.deepEqual(later([['P1', 200]], 19_322_645_354_750 + 1e9, 1_000.5), { powerW: null, clockMhz: null }, 'too short a time')
+    assert.deepEqual(later([['P1', 200]], 19_322_645_354_750 + 1e12, 1_000 + 3_600), { powerW: null, clockMhz: null }, "an hour's mean is no reading")
+    assert.equal(gpuPowerBetween(at(0, 1_000, [], 'mJ'), at(10, 21_000, [], 'mJ'), clocks).powerW, 2, 'in another unit')
+    assert.equal(parseGpuCounters('{"t":5,"e":7,"u":"furlongs"}'), null, 'a unit that is not known')
+    for (const bad of ['{}', 'null', '[1]', 'not json', '{"e":1,"u":"nJ"}', null]) assert.equal(parseGpuCounters(bad), null, String(bad))
   })
 
   test('pmset: each state, and a Mac without a battery', () => {
@@ -109,6 +158,7 @@ describe('parsers', () => {
 
   test('disk space: the container size, and used = size − available', () => {
     assert.deepEqual(diskSpaceOf({ bsize: 4096, blocks: 1_000, bavail: 400 }), { total: 4_096_000, used: 2_457_600 })
+    assert.deepEqual(diskSpaceOf({ bsize: 4096, blocks: 1_000, bfree: 450, bavail: 400 }), { total: 4_096_000, used: 2_457_600 }, 'only Linux keeps some back')
     assert.equal(diskSpaceOf({ bsize: 4096, blocks: 1_000, bavail: 2_000 }), null)
     assert.equal(diskSpaceOf({ bsize: 0, blocks: 1_000, bavail: 1 }), null)
     assert.equal(diskSpaceOf({ bsize: 4096, blocks: -1, bavail: 0 }), null)
@@ -122,7 +172,7 @@ function fakeMac() {
   const state = { t: 0, iface: 'en0', rx: 1_000_000, tx: 50_000, disks: [{ id: '0xa', read: 10_000_000, write: 5_000_000 }], gpu: 20 as number | null, battery: "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t70%; charging; 0:40 remaining present: true", fail: new Set<string>() }
   const calls: string[] = []
   const exec: ExecFile = async (file, args) => {
-    calls.push(file.split('/').pop()!)
+    calls.push(args[3] === MAC_GPU_SCRIPT ? 'gpu power' : file.split('/').pop()!)
     const ok = (stdout: string): ExecResult => ({ error: null, stdout })
     const name = file.split('/').pop()!
     if (state.fail.has(name)) return { error: Object.assign(new Error('failed'), { code: 1 }), stdout: '' }
@@ -326,7 +376,7 @@ describe('temperatures (the SMC)', () => {
     const state = { t: 0, heavy: true }
     const runs: string[][] = []
     const exec: ExecFile = async (file, args) => {
-      if (file !== OSASCRIPT_PATH) return { error: null, stdout: file.endsWith('route') ? '  interface: en0\n' : '' }
+      if (file !== OSASCRIPT_PATH || args[3] !== MAC_TEMP_SCRIPT) return { error: null, stdout: file.endsWith('route') ? '  interface: en0\n' : '' }
       runs.push([...args])
       const answer = answers.length > 1 ? answers.shift()! : answers[0]!
       return answer === null ? { error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }), stdout: '' } : { error: null, stdout: `${answer}\n` }
@@ -371,6 +421,46 @@ describe('temperatures (the SMC)', () => {
       await flaky.reader.refresh()
     }
     assert.equal(flaky.runs.length, 6, 'misses count only in a row')
+  })
+
+  test("an Apple silicon GPU's power and clock: the second run soon after the first, then a minute on", async () => {
+    const state = { t: 0, fail: false }
+    const runs: string[][] = []
+    const answer = () => JSON.stringify({ t: state.t / 1_000, e: state.t * 5e6, u: 'nJ', s: [['OFF', 0], ['P1', state.t]], ...(runs.at(-1)!.length === 4 ? { c: 'Q0hBTk5FTFM=', f: M1_MAX_CLOCKS } : {}) })
+    const exec: ExecFile = async (file, args) => {
+      if (file === OSASCRIPT_PATH && args[3] === MAC_GPU_SCRIPT) {
+        runs.push([...args])
+        return state.fail ? { error: new Error('failed'), stdout: '' } : { error: null, stdout: `${answer()}\n` }
+      }
+      return { error: null, stdout: args.includes('IOAccelerator') ? fixtureText('ioreg-gpu-m1-max.txt') : '' }
+    }
+    const reader = new MacSystemReader({ exec, mono: () => state.t, statfs: () => null, platform: 'darwin', volumeName: () => null, cpuModel: '' })
+    const at = async (t: number) => {
+      state.t = t
+      await reader.refresh()
+      const [gpu] = reader.snapshot()!.gpu!.devices!
+      return [runs.length, gpu!.powerW, gpu!.clockMhz]
+    }
+    assert.deepEqual(await at(0), [0, null, null], 'not before a GPU with cores is known')
+    assert.deepEqual(await at(5_000), [1, null, null], 'the first has nothing to compare with')
+    assert.deepEqual(await at(10_000), [2, 5, 389])
+    assert.deepEqual(runs.map((args) => args.slice(4)), [[], ['Q0hBTk5FTFM=']], 'handed the channels it found')
+    assert.deepEqual(await at(15_000), [2, 5, 389], 'on its cadence')
+    assert.deepEqual(await at(10_000 + SYSTEM_CADENCE.gpuPowerMs), [3, 5, 389])
+    state.fail = true
+    assert.deepEqual(await at(10_000 + 2 * SYSTEM_CADENCE.gpuPowerMs), [4, 5, 389], 'a run that fails carries the last figures')
+    for (let i = 3; i < 8; i++) await at(10_000 + i * SYSTEM_CADENCE.gpuPowerMs)
+    assert.deepEqual([runs.length, reader.snapshot()!.gpu!.devices![0]!.powerW], [3 + TEMP_TRIES, null], 'too old: gone; and asked less often after a few in a row')
+    assert.equal(runs.at(-1)!.length, 4, 'the channels are found afresh')
+  })
+
+  test('a Mac whose GPU does not say how many cores it has is not asked for power', async () => {
+    const mac = fakeMac()
+    for (let i = 0; i < 4; i++) {
+      mac.state.t = i * SYSTEM_CADENCE.gpuPowerMs
+      await mac.reader.refresh()
+    }
+    assert.equal(mac.calls.includes('gpu power'), false)
   })
 
   test('a script that fails (timed out, too busy, stopped) is asked less often, never given up on', async () => {

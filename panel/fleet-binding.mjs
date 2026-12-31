@@ -6,6 +6,7 @@
 //   plugin.request('fleet.snapshot')  -> the whole fleet with history; counts as a heartbeat
 //   plugin.request('fleet.heartbeat') -> keeps the worker polling fast while the panel is visible
 //   plugin.request('fleet.retry')     -> reads one machine now ("Retry connection")
+//   plugin.request('fleet.ssh')       -> reads a machine over SSH at an address, or stops that
 //   plugin.request('fleet.processes') -> one machine's processes (watchProcesses, toProcessList)
 //   plugin.on('fleet.update', ...)    -> current states plus each machine's recent points
 //
@@ -13,6 +14,7 @@
 // sample `FLEET` object (machines with CPU and memory percentages, 30 one-minute history points,
 // per-core groups, top workspaces, facts), with the gaps the live data has made explicit.
 
+import { disksOf, MAX_VOLUMES } from './disks.mjs'
 import { t } from './i18n.mjs'
 
 export const HEARTBEAT_MS = 5_000
@@ -31,12 +33,14 @@ export const REWRITE_REFRESH_MS = 15_000
  *  reading) is kept when either side has it, and left out when neither does. */
 export function mergeColumns(base, extra, windowMs) {
   const byTime = new Map()
-  // Optional columns: `ram`, then the 1.2 ones (network, disk, GPU, battery).
-  const optional = ['ram', 'ce', ...EXTRA_HISTORY_KEYS]
+  // The GPUs seen last come first: where there are too many, those are kept.
+  const gpuIds = new Set([extra, base].flatMap((cols) => Object.keys(cols?.gpus ?? {})))
+  // Optional columns: `ram`, the 1.2 ones (network, disk, GPU, battery), then each GPU's, by its id.
+  const optional = ['ram', 'ce', ...EXTRA_HISTORY_KEYS, ...gpuIds]
   const present = new Set()
   for (const cols of [base, extra]) {
     if (!cols || !Array.isArray(cols.t)) continue
-    const columns = optional.map((key) => (Array.isArray(cols[key]) ? cols[key] : null))
+    const columns = optional.map((key) => (gpuIds.has(key) ? cols.gpus?.[key] : cols[key])).map((c) => (Array.isArray(c) ? c : null))
     optional.forEach((key, k) => columns[k] && present.add(key))
     for (let i = 0; i < cols.t.length; i += 1) {
       byTime.set(cols.t[i], [cols.cpu?.[i] ?? null, cols.mem?.[i] ?? null, ...columns.map((c) => c?.[i] ?? null)])
@@ -50,15 +54,23 @@ export function mergeColumns(base, extra, windowMs) {
     cpu: kept.map((t) => byTime.get(t)[0]),
     mem: kept.map((t) => byTime.get(t)[1])
   }
+  const gpus = {}
   optional.forEach((key, k) => {
-    if (present.has(key)) merged[key] = kept.map((t) => byTime.get(t)[2 + k])
+    if (!present.has(key)) return
+    const column = kept.map((t) => byTime.get(t)[2 + k])
+    if (!gpuIds.has(key)) merged[key] = column
+    else if (column.some(finite) && Object.keys(gpus).length < MAX_GPUS) gpus[key] = column
   })
-  return merged
+  return Object.keys(gpus).length > 0 ? { ...merged, gpus } : merged
 }
 
 /** The history columns 1.2 adds: network bytes per second received and sent, disk bytes per
  *  second read and written, GPU %, battery %. */
 export const EXTRA_HISTORY_KEYS = Object.freeze(['rx', 'tx', 'dr', 'dw', 'gpu', 'bat'])
+
+/** The most GPUs kept for a machine, and the longest name shown for one (src/mac-system.ts). */
+const MAX_GPUS = 16
+const GPU_NAME_MAX = 48
 
 const emptyColumns = () => ({ t: [], cpu: [], mem: [] })
 
@@ -136,6 +148,8 @@ export function createFleetBinding(orca, options = {}) {
       thresholds: model.thresholds,
       fahrenheit: model.fahrenheit,
       starLink: model.starLink,
+      gpuOnCards: model.gpuOnCards,
+      diskSpace: model.diskSpace,
       omitted: model.omitted,
       clockOffsetMs,
       machines: model.order.map((id) => model.machines.get(id))
@@ -169,6 +183,8 @@ export function createFleetBinding(orca, options = {}) {
       thresholds: readThresholds(snapshot.thresholds),
       fahrenheit: snapshot.fahrenheit === true,
       starLink: snapshot.starLink !== false,
+      gpuOnCards: snapshot.gpuOnCards === true,
+      diskSpace: snapshot.diskSpace === true,
       historyRev: typeof snapshot.historyRev === 'number' ? snapshot.historyRev : null,
       run: typeof snapshot.run === 'string' ? snapshot.run : null,
       omitted: finite(snapshot.omitted) && snapshot.omitted > 0 ? snapshot.omitted : 0,
@@ -194,6 +210,8 @@ export function createFleetBinding(orca, options = {}) {
       thresholds: update.thresholds ? readThresholds(update.thresholds) : model.thresholds,
       fahrenheit: update.fahrenheit === true,
       starLink: update.starLink !== false,
+      gpuOnCards: update.gpuOnCards === true,
+      diskSpace: update.diskSpace === true,
       order: (update.machines ?? []).map((m) => m.id),
       machines
     }
@@ -300,6 +318,17 @@ export function createFleetBinding(orca, options = {}) {
       .catch(() => false)
   }
 
+  /** "Connect" (or, with an empty address, "Disconnect") on a machine's page: resolves true when
+   *  the worker took it, false for an address it could not use, null when it could not be kept.
+   *  `trust`: the key that was shown, for "Trust and connect". */
+  function ssh(id, address, trust) {
+    if (disposed) return Promise.resolve(null)
+    return plugin
+      .request('fleet.ssh', { id, address, ...(trust ? { trust } : {}) }, { timeoutMs: REQUEST_TIMEOUT_MS })
+      .then((answer) => answer?.ok === true)
+      .catch(() => null)
+  }
+
   /** "Star on GitHub", pressed: resolves true when the worker starred the project with the
    *  person's own GitHub CLI, false wherever it could not (the view then offers the page). */
   function star() {
@@ -363,6 +392,7 @@ export function createFleetBinding(orca, options = {}) {
     current: view,
     refresh,
     retry,
+    ssh,
     star,
     processes,
     watchProcesses,
@@ -893,6 +923,22 @@ function winDetailOf(m, total) {
   }
 }
 
+/** Reading a machine over SSH, for its page: offered to a basic one, and shown while an address is
+ *  kept for it. An offline machine is not connected to: it is `waiting`. */
+function sshOf(machine, online) {
+  const { address, suggested, state, problem, windows } = machine.ssh
+  return {
+    address: address ? plainText(address) : null,
+    suggested: suggested ?? '',
+    // `off` with an address: saved a moment ago, and not started yet.
+    state: !address ? 'off' : !online ? 'waiting' : state === 'off' ? 'connecting' : state,
+    problem: online && problem ? { ...problem, ...(problem.detail ? { detail: plainText(problem.detail) } : {}), ...(problem.key ? { command: keyCommand(problem.key, windows) } : {}) } : null
+  }
+}
+
+/** What shows a machine's own SSH key on that machine, to compare with the one it offered. */
+const keyCommand = (key, windows) => `ssh-keygen -lf ${windows ? 'C:\\ProgramData\\ssh\\' : '/etc/ssh/'}ssh_host_${/ed25519|ecdsa/.exec(key)?.[0] ?? 'rsa'}_key.pub`
+
 /** Why a memory pressure reading is all there is for a Mac, and what would add RAM in use. */
 function pressureNoteOf(m, local, basic) {
   if (local) return 'own'
@@ -905,6 +951,9 @@ function pressureNoteOf(m, local, basic) {
 
 const ageSecOf = (ms) => (finite(ms) && ms >= 1_000 ? Math.round(ms / 1_000) : null)
 const nonNegative = (value) => (finite(value) && value >= 0 ? value : null)
+const percent = (value) => (finite(value) ? Math.min(100, Math.max(0, value)) : null)
+/** The highest figure there is; null for none. */
+const highest = (values) => values.filter(finite).reduce((most, value) => Math.max(most ?? value, value), null)
 const BATTERY_STATES = ['charging', 'discharging', 'charged', 'not-charging']
 const POWER_SOURCES = ['ac', 'battery', 'ups']
 
@@ -961,12 +1010,15 @@ function systemOf(m, history, now) {
   const s = m.online === true && m.system && typeof m.system === 'object' ? m.system : null
   const net = s?.net && typeof s.net === 'object' && typeof s.net.iface === 'string' ? s.net : null
   const disk = s?.disk && typeof s.disk === 'object' ? s.disk : null
-  const gpu = s?.gpu && typeof s.gpu === 'object' && finite(s.gpu.percent) ? s.gpu : null
+  const gpu = s?.gpu && typeof s.gpu === 'object' ? s.gpu : null
   const bat = s?.battery && typeof s.battery === 'object' && typeof s.battery.present === 'boolean' ? s.battery : null
   const temp = s?.temp && typeof s.temp === 'object' ? s.temp : null
   const cpuC = temp ? tempOf(temp.cpuC) : null
   const gpuC = temp ? tempOf(temp.gpuC) : null
   const gpuOff = gpuC === null && temp?.gpuOff === true
+  const devices = gpusOf(gpu, history, now)
+  // A machine's one GPU temperature is its one GPU's.
+  if (devices.length === 1 && devices[0].tempC === null) Object.assign(devices[0], { tempC: gpuC, off: gpuOff })
   const total = disk ? nonNegative(disk.totalBytes) : null
   const used = disk && total !== null && total > 0 ? nonNegative(disk.usedBytes) : null
   return {
@@ -992,10 +1044,10 @@ function systemOf(m, history, now) {
           ioAgeSec: ageSecOf(disk.ioAgeMs),
           read: seriesOf(history, 'dr', now),
           write: seriesOf(history, 'dw', now),
-          volumes: volumesOf(disk.volumes)
+          volumes: disksOf({ totalBytes: total, usedBytes: used === null ? null : Math.min(used, total), unjudged: disk.unjudged === true, volumes: volumesOf(disk.volumes) }, m.host?.platform)
         }
       : null,
-    gpu: gpu ? { pct: Math.min(100, Math.max(0, gpu.percent)), ageSec: ageSecOf(gpu.ageMs), ...seriesOf(history, 'gpu', now) } : null,
+    gpu: devices.length > 0 ? { pct: highest(devices.map((d) => d.pct)), ageSec: ageSecOf(gpu.ageMs), rule: null, ...seriesOf(busiestGpu(history), 'gpu', now), devices } : null,
     battery: bat
       ? {
           present: bat.present,
@@ -1017,8 +1069,7 @@ const TEMP_MAX_C = 125
 /** A temperature in °C the panel shows: a whole number from TEMP_MIN_C to TEMP_MAX_C, else null. */
 const tempOf = (value) => (finite(value) && value >= TEMP_MIN_C && value <= TEMP_MAX_C ? Math.round(value) : null)
 
-/** The most volumes shown for a machine, and the longest name kept for one (src/mac-system.ts). */
-export const MAX_VOLUMES = 8
+/** The longest name kept for a volume (src/mac-system.ts). */
 const VOLUME_NAME_MAX = 40
 
 /** A machine's local volumes as the panel shows them: named as plain text on one line, sizes that
@@ -1032,10 +1083,52 @@ function volumesOf(raw) {
     const total = nonNegative(v.totalBytes)
     const used = nonNegative(v.usedBytes)
     if (!name || !total || used === null) continue
-    const usedBytes = Math.min(used, total)
-    out.push({ name, totalBytes: total, usedBytes, usedPct: (usedBytes / total) * 100, main: v.main === true })
+    out.push({ name, totalBytes: total, usedBytes: Math.min(used, total), main: v.main === true, unjudged: v.unjudged === true })
   }
   return out.sort((a, b) => Number(b.main) - Number(a.main))
+}
+
+/**
+ * A machine's GPUs as the panel shows them, by their ids (on Linux, where each sits in the computer),
+ * at most MAX_GPUS. A machine that gives only the one figure (before 1.7) has one GPU, of which only
+ * that is known.
+ */
+function gpusOf(raw, history, now) {
+  const listed = Array.isArray(raw?.devices) ? raw.devices.filter((d) => d && typeof d === 'object' && typeof d.id === 'string') : []
+  if (listed.length === 0) return finite(raw?.percent) ? [gpuOf(raw, history.gpu, history.t, now)] : []
+  return listed
+    .slice(0, MAX_GPUS)
+    .sort((a, b) => (a.id < b.id ? -1 : 1))
+    .map((d) => gpuOf(d, history.gpus?.[d.id], history.t, now))
+}
+
+/** One GPU: null for whatever its machine does not give. `use` is its history column. */
+function gpuOf(d, use, t, now) {
+  const total = nonNegative(d.memTotalBytes)
+  const used = nonNegative(d.memUsedBytes)
+  return {
+    id: typeof d.id === 'string' ? d.id : null,
+    name: typeof d.name === 'string' && d.name ? cleanName(d.name).slice(0, GPU_NAME_MAX) : null,
+    pct: percent(d.percent),
+    memUsedBytes: used,
+    memTotalBytes: total,
+    memPct: total && used !== null ? percent((used / total) * 100) : null,
+    tempC: tempOf(d.tempC),
+    off: false,
+    powerW: nonNegative(d.powerW),
+    powerLimitW: nonNegative(d.powerLimitW),
+    clockMhz: nonNegative(d.clockMhz),
+    cores: nonNegative(d.cores),
+    // Not judged, as the CPU's use is: a GPU busy for hours is one doing its work.
+    rule: null,
+    ...seriesOf({ t, gpu: use }, 'gpu', now)
+  }
+}
+
+/** The busiest GPU's use at each reading: one GPU's now, perhaps another's a minute ago. */
+function busiestGpu(history) {
+  const columns = [history.gpu, ...Object.values(history.gpus ?? {})]
+  return { t: history.t, gpu: (history.t ?? []).map((_, i) => highest(columns.map((column) => column?.[i]))) }
 }
 
 const PROCESS_STATES = ['full', 'top', 'waiting', 'unavailable']
@@ -1089,7 +1182,7 @@ function toMachine(m, thresholds, now, context) {
   const platform = m.host?.platform ?? null
   const cores = finite(m.host?.cores) && m.host.cores > 0 ? m.host.cores : Array.isArray(m.cpu?.perCore) ? m.cpu.perCore.length || null : null
   const basic = !local && m.tier !== 'full'
-  const percent = (value) => (finite(value) ? Math.min(100, Math.max(0, value)) : null)
+  const overSsh = m.beacon?.overSsh === true
   const cpuPct = percent(m.cpu?.percent)
   // An estimate from the load average is shown, labelled, but never judged or coloured.
   const estimated = m.cpu?.source === 'load'
@@ -1170,14 +1263,17 @@ function toMachine(m, thresholds, now, context) {
     },
     orca: m.orca && finite(m.orca.cpu) ? { cpuPct: m.orca.cpu / Math.max(1, cores ?? 1), memBytes: finite(m.orca.memory) ? m.orca.memory : null } : null,
     workspaces: online ? workspacesOf(m.workspaces, cores) : [],
-    install: !local && online && basic ? installHintOf(m, context, isMac) : null,
+    // One read over SSH, or about to be, is not offered the other way too.
+    install: !local && online && basic && !m.ssh?.address ? installHintOf(m, context, isMac) : null,
+    ssh: m.ssh && (online ? basic || overSsh : m.ssh.address) ? sshOf(m, online) : null,
     // The Fleet Monitor it runs: this computer's is the panel's own; a paired machine's, from its
-    // beacon (one that names none is older than FIRST_VERSIONED). withParity() adds the rest.
+    // beacon (one that names none is older than FIRST_VERSIONED). withParity() adds the rest. One
+    // read over SSH runs none.
     fleetMonitor: local
       ? context.version
         ? { version: context.version, legacy: false, outdated: false, newest: null, newestOn: null, update: updateCommand(m, context) }
         : null
-      : online && !basic
+      : online && !basic && !overSsh
         ? { ...remoteVersion(m.beacon), outdated: false, newest: null, newestOn: null, update: updateCommand(m, context) }
         : null,
     // The version of Orca it runs, last known (src/poller.ts reads it); withOrcaParity() adds the rest.
@@ -1201,6 +1297,8 @@ export function toFleet(view, now = Date.now()) {
       thresholds: readThresholds(null),
       fahrenheit: false,
       starLink: true,
+      gpuOnCards: false,
+      diskSpace: false,
       cliError: null,
       canStar: false,
       version: null,
@@ -1227,6 +1325,8 @@ export function toFleet(view, now = Date.now()) {
     thresholds,
     fahrenheit: view.fahrenheit === true,
     starLink: view.starLink !== false,
+    gpuOnCards: view.gpuOnCards === true,
+    diskSpace: view.diskSpace === true,
     cliError,
     canStar: view.cli?.canStar === true,
     version,

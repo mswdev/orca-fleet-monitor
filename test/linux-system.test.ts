@@ -12,16 +12,20 @@ import {
   LinuxSystemReader,
   listDir,
   NVIDIA_SMI_ARGS,
+  NVIDIA_SMI_GPU_ARGS,
   NVIDIA_SMI_PATH,
+  parseCardUevent,
   parseDiskstats,
   parseGpuBusyPercent,
   parseMilliC,
+  parseNvidiaGpus,
   parseNvidiaSmi,
   parseNvidiaSmiTemp,
   parsePowerSupplies,
   parseProcNetDev,
   parseProcNetIpv6Route,
   parseProcNetRoute,
+  pciAddress,
   physicalDisks,
   type PowerSupply,
   readBytesBounded,
@@ -29,7 +33,7 @@ import {
   REFRESH_DEADLINE_MS
 } from '../src/linux-system.ts'
 import type { ExecFile } from '../src/mac-memory.ts'
-import { heldTemp, SYSTEM_CADENCE, SYSTEM_MAX_AGE } from '../src/mac-system.ts'
+import { gpuDevice, heldTemp, SYSTEM_CADENCE, SYSTEM_MAX_AGE } from '../src/mac-system.ts'
 import type { SystemReader } from '../src/sampler.ts'
 import { fixtureText, flush } from './helpers.ts'
 
@@ -50,6 +54,11 @@ const netDev = (...rows: string[]): string => `${NET_DEV_HEAD}${rows.join('\n')}
 /** One /proc/diskstats row; `read` and `write` are sectors of 512 bytes. */
 const diskRow = (name: string, read: number | string, write: number | string, major = 8): string =>
   `${String(major).padStart(4)} ${'0'.padStart(7)} ${name} 4123 12 ${read} 812 9112 220 ${write} 4120 0 3012 5123 0 0 0 0 30 14`
+
+/** nvidia-smi's lines for NVIDIA_SMI_GPU_ARGS, for GPUs of which only the use and heat matter. */
+const smi = (...gpus: [percent: number, temp: number][]): string => gpus.map(([percent, temp], i) => `00000000:0${i + 1}:00.0, ${percent}, 879, 49140, ${temp}, 21.99, 200.00, NVIDIA RTX A6000\n`).join('')
+/** A card's `device/uevent`, as the kernel writes it. */
+const uevent = (address: string, id = '1002:744C', driver = 'amdgpu'): string => `DRIVER=${driver}\nPCI_CLASS=30000\nPCI_ID=${id}\nPCI_SUBSYS_ID=1DA2:E471\nPCI_SLOT_NAME=${address}\nMODALIAS=pci:v00001002d0000744C\n`
 
 describe('parsers', () => {
   test('the IPv4 default route: up, all-zero destination and mask, the lowest metric', () => {
@@ -162,6 +171,44 @@ describe('parsers', () => {
     assert.equal(parseNvidiaSmi('45, [Not Supported]\n'), 45, 'a GPU that gives no temperature still gives its utilisation')
     assert.equal(parseNvidiaSmi('[Not Supported], 50\n'), null)
     assert.equal(parseNvidiaSmi('45, 50, 3\n'), null, 'not the format asked for')
+  })
+
+  test('nvidia-smi: each GPU, with what it does not report left out', () => {
+    // Figures from four real computers' nvidia-smi (github.com/utkuozdemir/nvidia_gpu_exporter): a
+    // desktop's, a GPU that shares the computer's memory, one split into MIG instances, a server's.
+    const text = `00000000:01:00.0, 0, 0, 7982, 36, 63.15, 250.00, NVIDIA GeForce RTX 2080 SUPER
+0000000F:01:00.0, 0, [N/A], [N/A], 36, 3.86, [N/A], NVIDIA GB10
+00000000:00:09.0, [N/A], 44, 81559, 33, 71.86, 700.00, NVIDIA H100 80GB HBM3
+00000000:3D:00.0, 100, 183000, 183359, 37, 195.36, 1000.00, NVIDIA B200
+`
+    const mib = 2 ** 20
+    assert.deepEqual(
+      parseNvidiaGpus(text).map((d) => [d.id, d.name, d.percent, d.memUsedBytes, d.memTotalBytes, d.tempC, d.powerW, d.powerLimitW]),
+      [
+        ['0000:01:00.0', 'NVIDIA GeForce RTX 2080 SUPER', 0, 0, 7982 * mib, 36, 63.15, 250],
+        ['000f:01:00.0', 'NVIDIA GB10', 0, null, null, 36, 3.86, null],
+        ['0000:00:09.0', 'NVIDIA H100 80GB HBM3', null, 44 * mib, 81559 * mib, 33, 71.86, 700],
+        ['0000:3d:00.0', 'NVIDIA B200', 100, 183000 * mib, 183359 * mib, 37, 195.36, 1000]
+      ]
+    )
+    assert.deepEqual(parseNvidiaGpus('00000000:01:00.0, 250, 9000, 8000, 300, -1, x, A, B\n').map((d) => ({ ...d })), [
+      { id: '0000:01:00.0', name: 'A, B', percent: null, memUsedBytes: null, memTotalBytes: null, tempC: null, powerW: null, powerLimitW: null, clockMhz: null, cores: null }
+    ], 'out of range: left out')
+    assert.deepEqual(parseNvidiaGpus("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n"), [])
+    assert.deepEqual(parseNvidiaGpus('12, 61\n'), [])
+    assert.deepEqual(parseNvidiaGpus(null), [])
+    assert.equal(parseNvidiaGpus(smi(...Array.from({ length: 9 }, (): [number, number] => [1, 40]))).length, 9)
+  })
+
+  test("a card's PCI address in one spelling, and its maker", () => {
+    assert.equal(pciAddress('00000000:3D:00.0'), '0000:3d:00.0', "nvidia-smi's spelling")
+    assert.equal(pciAddress('0000:3d:00.0'), '0000:3d:00.0', "the kernel's")
+    assert.equal(pciAddress('00010000:E1:00.0'), '10000:e1:00.0', 'a domain past ffff')
+    assert.equal(pciAddress('0'), null)
+    assert.deepEqual(parseCardUevent(uevent('0000:03:00.0')), { id: '0000:03:00.0', vendor: 'AMD' })
+    assert.deepEqual(parseCardUevent(uevent('0000:03:00.0', '8086:56A0', 'i915')), { id: '0000:03:00.0', vendor: 'Intel' })
+    assert.deepEqual(parseCardUevent('DRIVER=panfrost\nOF_NAME=gpu\n'), { id: null, vendor: null }, "a SoC's GPU, on no PCI bus")
+    assert.deepEqual(parseCardUevent(null), { id: null, vendor: null })
   })
 
   test('nvidia-smi: the hottest GPU', () => {
@@ -320,7 +367,7 @@ describe('power supplies', () => {
 function fakeLinux(options: { platform?: string; heavyAllowed?: () => boolean } = {}) {
   const files = new Map<string, string>()
   const dirs = new Map<string, string[]>()
-  const state = { t: 0, smi: '55\n' as string | null, reads: [] as string[], lists: [] as string[], runs: [] as string[][], space: { bsize: 4096, blocks: 250_000_000, bavail: 100_000_000 } as { bsize: number; blocks: number; bavail: number } | null }
+  const state = { t: 0, smi: smi([55, 61]) as string | null, old: null as string | null, reads: [] as string[], lists: [] as string[], runs: [] as string[][], space: { bsize: 4096, blocks: 250_000_000, bavail: 100_000_000 } as { bsize: number; blocks: number; bavail: number } | null }
   const readFile = async (path: string): Promise<string | null> => {
     state.reads.push(path)
     return files.get(path) ?? null
@@ -335,6 +382,8 @@ function fakeLinux(options: { platform?: string; heavyAllowed?: () => boolean } 
   }
   const exec: ExecFile = async (file, args) => {
     state.runs.push([file, ...args])
+    // A driver from before one of the fields: what it says of it, on standard output, and then its answer.
+    if (state.old !== null) return args.includes(NVIDIA_SMI_ARGS[0]) ? { error: null, stdout: state.old } : { error: Object.assign(new Error('failed'), { code: 2 }), stdout: 'Field "memory.used" is not a valid field to query.\n\n' }
     return state.smi === null ? { error: Object.assign(new Error('failed'), { code: 9 }), stdout: '' } : { error: null, stdout: state.smi }
   }
   const reader = new LinuxSystemReader({ readFile, readDir, exec, mono: () => state.t, statfs: () => state.space, platform: options.platform ?? 'linux', ...(options.heavyAllowed ? { heavyAllowed: options.heavyAllowed } : {}) })
@@ -364,6 +413,7 @@ function laptop(options: { platform?: string; heavyAllowed?: () => boolean } = {
   pc.files.set('/sys/class/drm/version', 'drm 1.1.0 20060810\n')
   pc.files.set('/sys/class/drm/card0-DP-1/status', 'connected\n')
   pc.files.set('/sys/class/drm/renderD128/dev', '226:128\n')
+  pc.files.set('/sys/class/drm/card0/device/uevent', uevent('0000:c1:00.0', '1002:15BF'))
   pc.files.set('/sys/class/drm/card0/device/power/runtime_status', 'active\n')
   pc.files.set('/sys/class/drm/card0/device/gpu_busy_percent', '20\n')
   pc.supply('AC', AC(1))
@@ -380,7 +430,7 @@ describe('LinuxSystemReader', () => {
     assert.equal(first.disk?.readBytesPerSec, null)
     assert.equal(first.disk?.totalBytes, 1_024_000_000_000)
     assert.equal(first.disk?.usedBytes, 614_400_000_000)
-    assert.deepEqual(first.gpu, { percent: 20 })
+    assert.deepEqual(first.gpu, { percent: 20, devices: [gpuDevice('0000:c1:00.0', { name: 'AMD', percent: 20 })] })
     assert.deepEqual(first.battery, { present: true, percent: 70, state: 'charging', source: 'ac', minutesRemaining: 60 })
     pc.state.t = 5_000
     pc.net.rx += 2_500_000
@@ -525,7 +575,7 @@ describe('LinuxSystemReader', () => {
       },
       exec: async (file, args) => {
         pc.state.runs.push([file, ...args])
-        return { error: null, stdout: '55\n' }
+        return { error: null, stdout: smi([55, 61]) }
       },
       mono: () => pc.state.t,
       statfs: () => pc.state.space,
@@ -590,10 +640,13 @@ describe('LinuxSystemReader', () => {
 
   test('GPU: the busiest of the cards that say; a card that says nothing gives none', async () => {
     const pc = laptop()
+    pc.files.set('/sys/class/drm/card1/device/uevent', uevent('0000:03:00.0'))
     pc.files.set('/sys/class/drm/card1/device/gpu_busy_percent', '64\n')
+    pc.files.set('/sys/class/drm/card2/device/uevent', uevent('0000:04:00.0'))
     pc.files.set('/sys/class/drm/card2/device/gpu_busy_percent', 'busy\n')
     await pc.reader.refresh()
     assert.equal(pc.reader.snapshot()!.gpu?.percent, 64)
+    assert.deepEqual(pc.reader.snapshot()!.gpu?.devices?.map((d) => d.id), ['0000:c1:00.0', '0000:03:00.0'], 'the one with nothing to say is not listed')
     // An Intel GPU: a card, but no figure to read without privileges.
     const intel = laptop()
     intel.files.delete('/sys/class/drm/card0/device/gpu_busy_percent')
@@ -610,18 +663,90 @@ describe('LinuxSystemReader', () => {
   test('GPU: nvidia-smi only where the NVIDIA driver is loaded, by its full path, without a shell', async () => {
     const pc = laptop()
     pc.files.set('/proc/driver/nvidia/version', 'NVRM version: NVIDIA UNIX x86_64 Kernel Module  999.99\n')
-    pc.state.smi = '3\n91\n'
+    pc.state.smi = smi([3, 40], [91, 66])
     await pc.reader.refresh()
-    assert.deepEqual(pc.state.runs, [[NVIDIA_SMI_PATH, ...NVIDIA_SMI_ARGS]])
-    assert.deepEqual(pc.state.runs[0], ['/usr/bin/nvidia-smi', '--query-gpu=utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'])
+    assert.deepEqual(pc.state.runs, [[NVIDIA_SMI_PATH, ...NVIDIA_SMI_GPU_ARGS]])
+    assert.deepEqual(pc.state.runs[0], ['/usr/bin/nvidia-smi', '--query-gpu=pci.bus_id,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,name', '--format=csv,noheader,nounits'])
     assert.equal(pc.reader.snapshot()!.gpu?.percent, 91, 'the busiest of the AMD card (20) and the NVIDIA ones')
     // nvidia-smi fails: the AMD figure still stands.
     pc.state.smi = null
     pc.files.set('/sys/class/drm/card0/device/gpu_busy_percent', '8\n')
     pc.state.t = SYSTEM_CADENCE.gpuMs
     await pc.reader.refresh()
-    assert.deepEqual(pc.reader.snapshot()!.gpu, { percent: 8 })
+    assert.deepEqual(pc.reader.snapshot()!.gpu, { percent: 8, devices: [gpuDevice('0000:c1:00.0', { name: 'AMD', percent: 8 })] })
     assert.equal(pc.state.runs.length, 2, 'once each time the GPU is due')
+  })
+
+  test('GPU: an NVIDIA driver too old for the query is asked the short one, and gives what it always did', async () => {
+    const pc = laptop()
+    for (const path of [...pc.files.keys()]) if (path.startsWith('/sys/class/drm/')) pc.files.delete(path)
+    pc.files.set('/proc/driver/nvidia/version', 'NVRM version: NVIDIA UNIX x86_64 Kernel Module  999.99\n')
+    pc.state.old = '3, 40\n91, 66\n'
+    await pc.reader.refresh()
+    assert.deepEqual(pc.state.runs, [[NVIDIA_SMI_PATH, ...NVIDIA_SMI_GPU_ARGS], [NVIDIA_SMI_PATH, ...NVIDIA_SMI_ARGS]])
+    assert.deepEqual(NVIDIA_SMI_ARGS, ['--query-gpu=utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'], 'the query of 1.5 and 1.6, unchanged')
+    assert.deepEqual(pc.reader.snapshot()!.gpu, { percent: 91 }, 'the busiest, and no list')
+    assert.equal(pc.reader.snapshot()!.temp?.gpuC, 66)
+    // With another card beside it, a list of that one alone would hide the busiest.
+    pc.files.set('/sys/class/drm/card1/device/uevent', 'DRIVER=amdgpu\nPCI_ID=1002:744C\nPCI_SLOT_NAME=0000:c1:00.0\n')
+    pc.files.set('/sys/class/drm/card1/device/gpu_busy_percent', '2\n')
+    pc.state.t = SYSTEM_CADENCE.gpuMs
+    await pc.reader.refresh()
+    assert.deepEqual(pc.reader.snapshot()!.gpu, { percent: 91 })
+  })
+
+  test("GPU: an AMD card's memory, temperature and power; a sleeping card, and one nvidia-smi gave, are not read", async () => {
+    const pc = laptop()
+    const card = (n: number, files: Record<string, string>) => {
+      for (const [file, text] of Object.entries(files)) pc.files.set(`/sys/class/drm/card${n}/device/${file}`, text)
+    }
+    card(1, {
+      uevent: uevent('0000:03:00.0'),
+      gpu_busy_percent: '64\n',
+      mem_info_vram_used: '1717986918\n',
+      mem_info_vram_total: '25753026560\n',
+      'hwmon/hwmon5/name': 'amdgpu\n',
+      'hwmon/hwmon5/temp1_input': '54000\n',
+      'hwmon/hwmon5/temp1_label': 'edge\n',
+      'hwmon/hwmon5/temp2_input': '71000\n',
+      'hwmon/hwmon5/temp2_label': 'junction\n',
+      'hwmon/hwmon5/power1_average': '87000000\n',
+      'hwmon/hwmon5/power1_cap': '355000000\n'
+    })
+    // The GPU built into the CPU: a slice of the computer's memory, and the CPU's power too.
+    card(0, { mem_info_vram_used: '520093696\n', mem_info_vram_total: '536870912\n', 'hwmon/hwmon4/name': 'amdgpu\n', 'hwmon/hwmon4/temp1_input': '48000\n', 'hwmon/hwmon4/in1_label': 'vddnb\n', 'hwmon/hwmon4/power1_average': '28000000\n' })
+    // Newer cards give the power at the moment, not the average; a server's says its product.
+    card(2, { uevent: uevent('0000:43:00.0', '1002:740F'), product_name: 'AMD INSTINCT MI210\n', 'hwmon/hwmon6/name': 'amdgpu\n', 'hwmon/hwmon6/power1_input': '41500000\n' })
+    card(3, { uevent: uevent('0000:44:00.0'), 'power/runtime_status': 'suspended\n', gpu_busy_percent: '1\n' })
+    // An Intel card's driver gives a temperature, and no use without privileges.
+    card(4, { uevent: uevent('0000:45:00.0', '8086:56A0', 'i915'), 'hwmon/hwmon7/name': 'i915\n', 'hwmon/hwmon7/temp1_input': '39000\n' })
+    card(5, { uevent: uevent('0000:01:00.0', '10DE:2230', 'nvidia'), gpu_busy_percent: '5\n' })
+    pc.files.set('/proc/driver/nvidia/version', 'NVRM version: NVIDIA UNIX x86_64 Kernel Module  999.99\n')
+    pc.state.smi = smi([12, 61])
+    await pc.reader.refresh()
+    const mib = 2 ** 20
+    assert.deepEqual(pc.reader.snapshot()!.gpu, {
+      percent: 64,
+      devices: [
+        gpuDevice('0000:01:00.0', { name: 'NVIDIA RTX A6000', percent: 12, memUsedBytes: 879 * mib, memTotalBytes: 49140 * mib, tempC: 61, powerW: 21.99, powerLimitW: 200 }),
+        gpuDevice('0000:c1:00.0', { name: 'AMD', percent: 20, tempC: 48 }),
+        gpuDevice('0000:03:00.0', { name: 'AMD', percent: 64, memUsedBytes: 1_717_986_918, memTotalBytes: 25_753_026_560, tempC: 54, powerW: 87, powerLimitW: 355 }),
+        gpuDevice('0000:43:00.0', { name: 'AMD INSTINCT MI210', powerW: 41.5 }),
+        gpuDevice('0000:45:00.0', { name: 'Intel', tempC: 39 })
+      ]
+    })
+    assert.equal(pc.readsOf('/sys/class/drm/card3/device/gpu_busy_percent'), 0, 'asleep: not woken')
+  })
+
+  test('GPU: a server whose GPUs do not say how busy they are still lists them', async () => {
+    const pc = laptop()
+    for (const path of [...pc.files.keys()]) if (path.startsWith('/sys/class/drm/')) pc.files.delete(path)
+    pc.files.set('/proc/driver/nvidia/version', 'NVRM version: NVIDIA UNIX x86_64 Kernel Module  999.99\n')
+    pc.state.smi = '00000000:00:09.0, [N/A], 44, 81559, 33, 71.86, 700.00, NVIDIA H100 80GB HBM3\n'
+    await pc.reader.refresh()
+    const gpu = pc.reader.snapshot()!.gpu!
+    assert.equal(gpu.percent, null)
+    assert.equal(gpu.devices!.length, 1)
   })
 
   test('temperatures: hwmon with the GPU, a sleeping GPU passed over, nvidia-smi in the same run', async () => {
@@ -644,7 +769,7 @@ describe('LinuxSystemReader', () => {
     assert.equal(pc.readsOf('/sys/class/hwmon/hwmon3/temp1_input'), 0, 'not a CPU or a GPU: not read')
     // NVIDIA's driver: its temperature comes with its utilisation, in the one run.
     pc.files.set('/proc/driver/nvidia/version', 'NVRM version: NVIDIA UNIX x86_64 Kernel Module  999.99\n')
-    pc.state.smi = '30, 66\n'
+    pc.state.smi = smi([30, 66])
     pc.state.t = SYSTEM_CADENCE.gpuMs
     await pc.reader.refresh()
     assert.equal(pc.state.runs.length, 1)
@@ -732,6 +857,7 @@ describe('LinuxSystemReader', () => {
 
   test('GPU: one that is asleep is not woken to be asked', async () => {
     const pc = laptop()
+    pc.files.set('/sys/class/drm/card1/device/uevent', uevent('0000:03:00.0'))
     pc.files.set('/sys/class/drm/card1/device/power/runtime_status', 'suspended\n')
     pc.files.set('/sys/class/drm/card1/device/gpu_busy_percent', '99\n')
     pc.files.set('/proc/driver/nvidia/version', 'NVRM version: NVIDIA UNIX x86_64 Kernel Module  999.99\n')
@@ -937,6 +1063,19 @@ describe('a Linux that does not behave', () => {
     await reader.refresh()
     assert.equal(hangs, 1)
     assert.equal(reader.snapshot()?.battery, null)
+  })
+
+  test('disk space as `df` has it: what is kept for root is neither used nor free', async () => {
+    // A new ext4 disk: `df -h` says size 1007G, used 2.6G, available 954G.
+    const blocks = (gib: number): number => Math.round((gib * 2 ** 30) / 4096)
+    const statfs = () => ({ bsize: 4096, blocks: blocks(1_007), bfree: blocks(1_007) - blocks(2.6), bavail: blocks(954) })
+    const reader = new LinuxSystemReader({ readFile: async (path) => (path === '/proc/self/mounts' ? '/dev/sda1 / ext4 rw 0 0' : null), readDir: async () => null, mono: () => 0, statfs, platform: 'linux' })
+    await reader.refresh()
+    const disk = reader.snapshot()!.disk!
+    const used = 4096 * blocks(2.6)
+    assert.deepEqual([disk.totalBytes, disk.usedBytes], [used + 4096 * blocks(954), used])
+    assert.deepEqual(disk.volumes, [{ name: '/', totalBytes: disk.totalBytes, usedBytes: used, main: true }])
+    assert.ok((used / disk.totalBytes!) * 100 < 1, 'not 5%')
   })
 
   test('disk space is the real disk where / is a small image that is always full', () => {

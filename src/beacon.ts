@@ -3,13 +3,13 @@
 //
 // Compatibility: the version stays 1 for as long as fields are only added. A reader ignores keys
 // it does not know, and every key added after the first release (`cg`; `mm` in 1.1; `nw`, `dk`,
-// `gp`, `bt` and `pl` in 1.2; `wm` in 1.3; `fv` in 1.4) is optional, so an older Fleet Monitor on
-// either side keeps working.
+// `gp`, `bt` and `pl` in 1.2; `wm` in 1.3; `fv` in 1.4; `tp` in 1.5; `gd` in 1.7) is optional, so an
+// older Fleet Monitor on either side keeps working.
 // The process list travels in lines of its own (src/process-line.ts), which beacon readers skip.
 import { clipText, COUNT_LIMITS, firstEntries, isPluginVersion, lastEntries } from './bounds.ts'
 import { groupsFit } from './core-groups.ts'
-import { isInterfaceName, MAX_VOLUMES, TEMP_MAX_C, TEMP_MIN_C, VOLUME_NAME_MAX } from './mac-system.ts'
-import type { BatteryReading, BeaconRecord, CoreGroup, DiskReading, GpuReading, LocalSample, MacMemory, MacSystem, NetReading, PressureLevel, TempReading, VolumeReading, WinMemory } from './model.ts'
+import { GPU_NAME_MAX, gpuDevice, isGpuId, isInterfaceName, MAX_GPUS, MAX_VOLUMES, TEMP_MAX_C, TEMP_MIN_C, VOLUME_NAME_MAX } from './mac-system.ts'
+import type { BatteryReading, BeaconRecord, CoreGroup, DiskReading, GpuDevice, GpuReading, LocalSample, MacMemory, MacSystem, NetReading, PressureLevel, TempReading, VolumeReading, WinMemory } from './model.ts'
 
 export const BEACON_PREFIX = 'FLEETMON1 '
 export const BEACON_VERSION = 1
@@ -47,6 +47,8 @@ type Wire = {
   nw?: WireNet
   dk?: WireDisk
   gp?: WireGpu
+  /** Each GPU (1.7). See WireGpuRow. */
+  gd?: WireGpuRow[]
   bt?: WireBattery
   /** CPU and GPU temperature (1.5). See WireTemp. */
   tp?: WireTemp
@@ -67,10 +69,17 @@ type Wire = {
 type WireNet = { i: string; r?: number; t?: number; a?: number }
 /** `dk`: the main volume's size (`s`) and used bytes (`u`), with their age (`sa`, ms); bytes per
  *  second read (`r`) and written (`w`) over every disk, with their age (`ia`, ms); and (1.4) every
- *  local volume (`v`): [name, size, used, 1 for the main one else 0], the main one first. */
-type WireDisk = { s?: number; u?: number; sa?: number; r?: number; w?: number; ia?: number; v?: [string, number, number, 0 | 1][] }
-/** `gp`: GPU utilisation % (`u`) and its age (`a`, ms). */
-type WireGpu = { u: number; a?: number }
+ *  local volume (`v`): [name, size, used, 1 for the main one else 0], the main one first. `j` 1, and
+ *  a last 1 in a volume (1.7): it can be judged by its figures. A Mac's without it cannot, as before
+ *  1.7 none could; other systems' always can. */
+type WireDisk = { s?: number; u?: number; j?: 1; sa?: number; r?: number; w?: number; ia?: number; v?: ([string, number, number, 0 | 1] | [string, number, number, 0 | 1, 1])[] }
+/** `gp`: the busiest GPU's utilisation % (`u`), absent where none gives one (1.7), and the age of
+ *  every GPU figure (`a`, ms). */
+type WireGpu = { u?: number; a?: number }
+/** `gd`, one GPU: [id, name, utilisation %, memory used and total (MiB), °C, watts drawn, power
+ *  limit (watts), clock (MHz), cores]. Null where unknown, and the nulls at the end left off. A
+ *  later version may add to the end. */
+type WireGpuRow = (string | number | null)[]
 /** `tp`: CPU (`c`) and GPU (`g`) temperature in whole °C; `z` 1 when the CPU figure is an ACPI
  *  thermal zone, `o` 1 when the GPU is at rest with its sensors off; age in ms (`a`). */
 type WireTemp = { c?: number; g?: number; z?: 1; o?: 1; a?: number }
@@ -94,18 +103,18 @@ function opt<K extends string>(key: K, value: number | null | undefined, round =
 
 /** The volumes for `dk.v`: at most MAX_VOLUMES, each named in at most VOLUME_NAME_MAX characters. */
 function encodeVolumes(volumes: readonly VolumeReading[] | undefined): Pick<WireDisk, 'v'> {
-  const v: [string, number, number, 0 | 1][] = []
+  const v: NonNullable<WireDisk['v']> = []
   for (const vol of volumes ?? []) {
     if (v.length >= MAX_VOLUMES) break
     const name = clipText(vol.name, VOLUME_NAME_MAX)
     if (!name || !Number.isSafeInteger(vol.totalBytes) || !Number.isSafeInteger(vol.usedBytes)) continue
-    v.push([name, vol.totalBytes, vol.usedBytes, vol.main ? 1 : 0])
+    v.push([name, vol.totalBytes, vol.usedBytes, vol.main ? 1 : 0, ...(vol.unjudged ? ([] as const) : ([1] as const))])
   }
   return v.length > 0 ? { v } : {}
 }
 
 /** `dk.v` back to volumes: names as text, bounded; a row out of shape is left out. */
-function decodeVolumes(raw: unknown): VolumeReading[] | null {
+function decodeVolumes(raw: unknown, mac: boolean): VolumeReading[] | null {
   const out: VolumeReading[] = []
   for (const row of firstEntries(raw, MAX_VOLUMES)) {
     if (!Array.isArray(row)) continue
@@ -113,20 +122,75 @@ function decodeVolumes(raw: unknown): VolumeReading[] | null {
     const total = within(row[1], 1, MAX_VOLUME_BYTES)
     const used = total === null ? null : within(row[2], 0, total)
     if (!name || total === null || used === null) continue
-    out.push({ name, totalBytes: total, usedBytes: used, ...(row[3] === 1 ? { main: true } : {}) })
+    out.push({ name, totalBytes: total, usedBytes: used, ...(row[3] === 1 ? { main: true } : {}), ...(mac && row[4] !== 1 ? { unjudged: true } : {}) })
   }
   return out.length > 0 ? out : null
 }
 
-function encodeSystem(system: MacSystem | null | undefined): Pick<Wire, 'nw' | 'dk' | 'gp' | 'bt' | 'tp' | 'wm'> {
+/** The GPUs for `gd`: at most MAX_GPUS, each named in at most GPU_NAME_MAX characters. */
+function encodeGpus(devices: readonly GpuDevice[]): WireGpuRow[] {
+  const whole = (value: number | null, per = 1): number | null => (value === null ? null : Math.round(value / per))
+  const watts = (value: number | null): number | null => (value === null ? null : round1(value))
+  return devices.slice(0, MAX_GPUS).map((d) => {
+    const row = [
+      d.id,
+      d.name === null ? null : clipText(d.name, GPU_NAME_MAX),
+      whole(d.percent),
+      whole(d.memUsedBytes, 2 ** 20),
+      whole(d.memTotalBytes, 2 ** 20),
+      whole(d.tempC),
+      watts(d.powerW),
+      watts(d.powerLimitW),
+      whole(d.clockMhz),
+      whole(d.cores)
+    ]
+    while (row.at(-1) === null) row.pop()
+    return row
+  })
+}
+
+/** `gd` back to GPUs, each figure bounded, or null when it is out of range; a row without an id, or
+ *  with another's, is left out. */
+function decodeGpus(raw: unknown): GpuDevice[] | null {
+  const out = new Map<string, GpuDevice>()
+  for (const row of firstEntries(raw, MAX_GPUS)) {
+    if (!Array.isArray(row) || !isGpuId(row[0]) || out.has(row[0])) continue
+    const [id, name, percent, used, total, temp, power, limit, clock, cores] = row
+    const mib = (value: unknown, max: number): number | null => {
+      const n = within(value, 0, max / 2 ** 20)
+      return n === null ? null : n * 2 ** 20
+    }
+    const memTotalBytes = mib(total, MAX_MEMORY_BYTES)
+    out.set(
+      id,
+      gpuDevice(id, {
+        name: str(name, GPU_NAME_MAX)?.trim() || null,
+        percent: within(percent, 0, 100),
+        memUsedBytes: mib(used, memTotalBytes ?? MAX_MEMORY_BYTES),
+        memTotalBytes,
+        tempC: within(temp, TEMP_MIN_C, TEMP_MAX_C),
+        powerW: within(power, 0, MAX_GPU_WATTS),
+        powerLimitW: within(limit, 1, MAX_GPU_WATTS),
+        clockMhz: within(clock, 1, MAX_GPU_MHZ),
+        cores: within(cores, 1, MAX_GPU_CORES)
+      })
+    )
+  }
+  return out.size > 0 ? [...out.values()] : null
+}
+
+type WireSystem = Pick<Wire, 'nw' | 'dk' | 'gp' | 'gd' | 'bt' | 'tp' | 'wm'>
+
+function encodeSystem(system: MacSystem | null | undefined): WireSystem {
   if (!system) return {}
-  const out: Pick<Wire, 'nw' | 'dk' | 'gp' | 'bt' | 'tp' | 'wm'> = {}
+  const out: WireSystem = {}
   const { net, disk, gpu, battery, temp, winMemory } = system
   if (net && isInterfaceName(net.iface)) out.nw = { i: net.iface, ...opt('r', net.rxBytesPerSec), ...opt('t', net.txBytesPerSec), ...opt('a', net.ageMs) }
   if (disk) {
     const dk: WireDisk = {
       ...opt('s', disk.totalBytes),
       ...opt('u', disk.usedBytes),
+      ...(disk.usedBytes === null || disk.unjudged ? {} : { j: 1 as const }),
       ...opt('sa', disk.spaceAgeMs),
       ...opt('r', disk.readBytesPerSec),
       ...opt('w', disk.writeBytesPerSec),
@@ -135,7 +199,8 @@ function encodeSystem(system: MacSystem | null | undefined): Pick<Wire, 'nw' | '
     }
     if (Object.keys(dk).length > 0) out.dk = dk
   }
-  if (gpu && Number.isFinite(gpu.percent)) out.gp = { u: Math.round(gpu.percent), ...opt('a', gpu.ageMs) }
+  if (gpu) out.gp = { ...opt('u', gpu.percent), ...opt('a', gpu.ageMs) }
+  if (gpu?.devices?.length) out.gd = encodeGpus(gpu.devices)
   if (temp && (temp.cpuC !== null || temp.gpuC !== null || temp.gpuOff)) {
     out.tp = {
       ...opt('c', temp.cpuC),
@@ -173,6 +238,11 @@ function encodeSystem(system: MacSystem | null | undefined): Pick<Wire, 'nw' | '
 const MAX_RATE = 1e12
 /** A volume larger than this is nonsense (an exbibyte). */
 const MAX_VOLUME_BYTES = 2 ** 60
+/** The most power one GPU can draw, the fastest clock it can run at and the most cores it can have,
+ *  each by a wide margin. */
+const MAX_GPU_WATTS = 10_000
+const MAX_GPU_MHZ = 20_000
+const MAX_GPU_CORES = 1_000_000
 
 function record(raw: unknown): Record<string, unknown> | null {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null
@@ -208,11 +278,13 @@ function decodeSystem(w: Record<string, unknown>): MacSystem | null {
     const ioAge = ageOf(dk.ia)
     const read = within(dk.r, 0, MAX_RATE)
     const write = within(dk.w, 0, MAX_RATE)
-    const volumes = decodeVolumes(dk.v)
+    const mac = w.p === 'darwin'
+    const volumes = decodeVolumes(dk.v, mac)
     if (used !== null || read !== null || write !== null || volumes) {
       disk = {
         totalBytes: used === null ? null : total,
         usedBytes: used,
+        ...(used !== null && mac && dk.j !== 1 ? { unjudged: true } : {}),
         ...(used !== null && spaceAge !== undefined ? { spaceAgeMs: spaceAge } : {}),
         readBytesPerSec: read,
         writeBytesPerSec: write,
@@ -224,9 +296,10 @@ function decodeSystem(w: Record<string, unknown>): MacSystem | null {
   let gpu: GpuReading | null = null
   const gp = record(w.gp)
   const gpuPercent = gp ? within(gp.u, 0, 100) : null
-  if (gp && gpuPercent !== null) {
-    const age = ageOf(gp.a)
-    gpu = { percent: gpuPercent, ...(age === undefined ? {} : { ageMs: age }) }
+  const devices = decodeGpus(w.gd)
+  if (gpuPercent !== null || devices) {
+    const age = ageOf(gp?.a)
+    gpu = { percent: gpuPercent, ...(devices ? { devices } : {}), ...(age === undefined ? {} : { ageMs: age }) }
   }
   let battery: BatteryReading | null = null
   const bt = record(w.bt)
@@ -475,13 +548,15 @@ export function encodeBeacon(
     // with an empty string, so it is not taken for an older one.
     ...('version' in meta ? { fv: isPluginVersion(meta.version) ? meta.version : '' } : {})
   }
-  // Degrade in steps: per-core values (and the groups over them) first, then the network, disk,
-  // GPU, battery, temperature and Windows memory figures, then long free-text fields. The Mac
-  // memory figures (about 200 characters) stay in every step: they are what health and alerts are
-  // judged on.
-  const bare = { ...wire, pc: undefined, cg: undefined }
+  // Degrade in steps: the GPUs' names first, then all but the machine's one GPU figure, then
+  // per-core values (and the groups over them), then the network, disk, GPU, battery, temperature
+  // and Windows memory figures, then long free-text fields. The Mac memory figures (about 200
+  // characters) stay in every step: they are what health and alerts are judged on.
+  const unnamed = { ...wire, gd: wire.gd?.map(([id, , ...figures]) => [id!, null, ...figures]) }
+  const single = { ...wire, gd: undefined }
+  const bare = { ...single, pc: undefined, cg: undefined }
   const plain = { ...bare, nw: undefined, dk: undefined, gp: undefined, bt: undefined, tp: undefined, wm: undefined }
-  const attempts: Wire[] = [wire, bare, plain, { ...plain, h: clip(wire.h, TEXT_LIMIT), m: clip(wire.m, TEXT_LIMIT), rl: clip(wire.rl, 32) }]
+  const attempts: Wire[] = [wire, unnamed, single, bare, plain, { ...plain, h: clip(wire.h, TEXT_LIMIT), m: clip(wire.m, TEXT_LIMIT), rl: clip(wire.rl, 32) }]
   for (const attempt of attempts) {
     const line = BEACON_PREFIX + JSON.stringify(attempt)
     if (line.length <= maxChars) {

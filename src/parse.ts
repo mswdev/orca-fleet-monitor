@@ -137,7 +137,27 @@ export function topWorkspaces(
   return { byCpu, byMemory }
 }
 
-export type EnvironmentEntry = { id: string; name: string; runtimeId: string | null }
+export type EnvironmentEntry = {
+  id: string
+  name: string
+  runtimeId: string | null
+  /** Node's name for its platform; null for one paired before Orca kept it. */
+  platform: string | null
+  /** The host name or address it was paired at; null when Orca reaches it through a tunnel. */
+  address: string | null
+}
+
+const LOOPBACK = /^(localhost|.+\.localhost|localhost\.localdomain|ip6-(localhost|loopback)|127\..+|::1|::ffff:7f.+)$/i
+
+/** The host in an environment's preferred endpoint (`ws://host:port`), or its first. */
+function endpointHost(environment: Record<string, unknown>): string | null {
+  const endpoints = firstEntries(environment.endpoints, COUNT_LIMITS.environments).map(record)
+  const chosen = endpoints.find((e) => e.id === environment.preferredEndpointId) ?? endpoints[0]
+  const url = typeof chosen?.endpoint === 'string' ? URL.parse(chosen.endpoint) : null
+  if (!url || !/^wss?:$/.test(url.protocol)) return null
+  const host = url.hostname.replace(/^\[|\]$/g, '')
+  return host && !LOOPBACK.test(host) ? host : null
+}
 
 /** Paired Orca servers from `orca environment list --json`, one per runtime, minus this one. */
 export function parseEnvironments(envelope: Envelope, localRuntimeId: string | null = null): EnvironmentEntry[] {
@@ -164,7 +184,7 @@ export function parseEnvironments(envelope: Envelope, localRuntimeId: string | n
     if (runtimeId) {
       seenRuntimes.add(runtimeId)
     }
-    out.push({ id, name: text(e.name, id).trim() || id, runtimeId })
+    out.push({ id, name: text(e.name, id).trim() || id, runtimeId, platform: text(e.hostPlatform, '', TEXT_LIMITS.label) || null, address: endpointHost(e) })
   }
   return out
 }

@@ -3,8 +3,10 @@
 import { assert, describe, test } from 'orca/testing'
 import { decodeBeacon, encodeBeacon } from '../src/beacon.ts'
 import { LinuxSystemReader, linuxVolumePlaces, parseZfsList } from '../src/linux-system.ts'
-import { MacSystemReader, macMainVolumeName, macVolumePlaces, MAX_VOLUMES, MOUNT_PATH, parseMacMounts, readVolumes, systemSnapshot } from '../src/mac-system.ts'
+import { MacSystemReader, macMainVolumeName, macVolumePlaces, MAC_FREE_SCRIPT, MAX_VOLUMES, MOUNT_PATH, parseBackupDisks, parseBackupMounts, parseMacFree, parseMacMounts, readVolumes, systemSnapshot, TMUTIL_PATH } from '../src/mac-system.ts'
+import { disksOf } from '../panel/disks.mjs'
 import { parseVolAnswer } from '../src/win-system.ts'
+import * as v161 from './fixtures/beacon-1.6.1.ts'
 import { localSample } from './helpers.ts'
 
 const statfs = (sizes: Record<string, [number, number]>) => async (path: string) => {
@@ -93,6 +95,234 @@ describe('a Mac', () => {
       { path: '/Volumes/Old Drive', name: 'Old Drive' },
       { path: '/Volumes/Old Photos', name: 'Old Photos' }
     ], 'partitions of another kind are disks of their own')
+  })
+})
+
+describe("a Mac's free space", () => {
+  const paths = ['/System/Volumes/Data', '/', '/Volumes/Media']
+
+  test('is what Finder calls available, by path, or 0; anything else is no answer', () => {
+    assert.deepEqual([...parseMacFree('[138586448293,138586448293,0]\n', paths)], [['/System/Volumes/Data', 138586448293], ['/', 138586448293], ['/Volumes/Media', 0]])
+    for (const text of [null, '', 'null', '{}', '[1,2]', '[null,"5",-1]', '[1.5,-1,1e300]']) assert.equal(parseMacFree(text, paths).size, 0, String(text))
+  })
+
+  test('counts purgeable space on every disk, never less than statfs gives, and outlives a missed answer', async () => {
+    const mounts = [
+      '/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)',
+      '/dev/disk7s1 on /Volumes/Media (apfs, local, nodev, nosuid, journaled, noowners)'
+    ].join('\n')
+    let now = 0
+    let answer: number[] = []
+    let asked: string[][] = []
+    const reader = new MacSystemReader({
+      platform: 'darwin',
+      mono: () => now,
+      cpuModel: 'none',
+      volumeName: () => 'Macintosh HD',
+      statfs: () => ({ bsize: 1000, blocks: 1000, bavail: 100 }),
+      exec: async (file, args) => {
+        if (file === MOUNT_PATH) return { stdout: mounts, error: null }
+        if (args[3] !== MAC_FREE_SCRIPT) return { stdout: '', error: null }
+        asked.push(args.slice(4))
+        return { stdout: JSON.stringify(answer.length > 0 ? args.slice(4).map((path) => answer[paths.indexOf(path)]) : null), error: null }
+      }
+    })
+    const read = async (free: number[], at: number) => {
+      answer = free
+      asked = []
+      now = at
+      await reader.refresh()
+      const disk = reader.snapshot()?.disk
+      return [disk?.usedBytes, ...(disk?.volumes ?? []).map((v) => v.usedBytes)]
+    }
+    assert.deepEqual(await read([250_000, 250_000, 0], 0), [750_000, 750_000, 900_000])
+    assert.deepEqual(asked, [['/System/Volumes/Data', '/'], ['/Volumes/Media']], 'the start-up disk by itself')
+    assert.deepEqual(await read([], 61_000), [750_000, 750_000, 900_000], 'the last answer stands in')
+    assert.deepEqual(await read([0, 0, 0], 200_000), [900_000, 900_000, 900_000], 'for three minutes')
+    assert.deepEqual(await read([90_000, 90_000, 2_000_000], 261_000), [900_000, 900_000, 0], 'never less than statfs, nor more than the disk')
+  })
+
+  test('a disk is not judged until Finder has said what is available on it, or that it has no figure, which the start-up disk always has', async () => {
+    let other = ''
+    let now = 0
+    let answer: number | null | 'none' = 'none'
+    const reader = new MacSystemReader({
+      platform: 'darwin',
+      mono: () => now,
+      cpuModel: 'none',
+      volumeName: () => 'Macintosh HD',
+      // 500 GB, of which statfs counts 499 as used.
+      statfs: () => ({ bsize: 1000, blocks: 500_000_000, bavail: 1_000_000 }),
+      exec: async (file, args) => {
+        if (file === MOUNT_PATH) return { stdout: `/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)\n${other}`, error: null }
+        if (args.includes('AppleAPFSVolume')) return { stdout: '', error: null }
+        if (args[3] !== MAC_FREE_SCRIPT || answer === 'none') return { stdout: '', error: new Error('timed out') }
+        return { stdout: JSON.stringify(args.slice(4).map(() => answer)), error: null }
+      },
+      statfsAsync: async () => ({ bsize: 1000, blocks: 500_000_000, bavail: 1_000_000 })
+    })
+    const second = async (free: typeof answer) => {
+      await read(free)
+      return disksOf(reader.snapshot()!.disk, 'darwin').map((d) => `${d.usedPct}% ${d.level}`)[1]
+    }
+    const read = async (free: typeof answer) => {
+      answer = free
+      await reader.refresh()
+      now += 61_000
+      const { disk } = reader.snapshot()!
+      const sent = decodeBeacon(encodeBeacon(localSample({ platform: 'darwin', system: reader.snapshot() }), { run: 'r', seq: 1, intervalMs: 5_000 }))!.system!.disk!
+      // Its own figures alone, as where its disks could not be listed; and as another machine has them.
+      return [disk, { ...disk!, volumes: [] }, sent, { ...sent, volumes: [] }].map((d) => disksOf(d, 'darwin')[0]!).map((d) => `${d.usedPct}% ${d.level}`)
+    }
+    for (const none of ['none', null, null, null, null, 0] as const) assert.deepEqual(await read(none), Array(4).fill('99% ok'), `shown, and not judged: ${none}`)
+    assert.deepEqual(await read(2e9), Array(4).fill('99% critical'))
+    assert.deepEqual(await read(200e9), Array(4).fill('60% ok'))
+    for (const none of [null, 0] as const) assert.deepEqual(await read(none), Array(4).fill('60% ok'), `no figure now: the last one stands in: ${none}`)
+    assert.deepEqual(await read(null), Array(4).fill('99% ok'), 'and once that is too old, it is as at first')
+    assert.deepEqual(await read(0), Array(4).fill('99% critical'), 'but with 0, there is nothing more to count')
+
+    // Another disk, of any format, has no such figure: it is judged by what is free.
+    for (other of ['/dev/disk5s1 on /Volumes/Media (apfs, local, journaled)', '/dev/disk6s1 on /Volumes/Card (exfat, local, noowners)']) {
+      now += 10 * 61_000
+      for (const none of ['none', null] as const) assert.equal(await second(none), '99% ok', `${other}: ${none}`)
+      assert.equal(await second(0), '99% critical', other)
+      assert.equal(await second(200e9), '60% ok', other)
+      assert.equal(await second(0), '60% ok', other)
+      for (let minute = 0; minute < 3; minute += 1) await second(0)
+      assert.equal(await second(0), '99% critical', 'one that has had no figure for that long is judged without one')
+    }
+  })
+
+  test('0 for the start-up disk from the first is judged once it has lasted', async () => {
+    let now = 0
+    const reader = new MacSystemReader({
+      platform: 'darwin',
+      mono: () => now,
+      cpuModel: 'none',
+      volumeName: () => 'Macintosh HD',
+      statfs: () => ({ bsize: 1000, blocks: 500_000_000, bavail: 1_000_000 }),
+      exec: async (file, args) => {
+        if (file === MOUNT_PATH) return { stdout: '/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)', error: null }
+        return { stdout: args[3] === MAC_FREE_SCRIPT ? '[0,0]' : '', error: null }
+      }
+    })
+    const levels: string[] = []
+    for (let minute = 0; minute < 5; minute += 1) {
+      await reader.refresh()
+      now += 61_000
+      levels.push(disksOf(reader.snapshot()!.disk, 'darwin')[0]!.level)
+    }
+    assert.deepEqual(levels, ['ok', 'ok', 'ok', 'critical', 'critical'])
+  })
+
+  test('another disk that does not answer never costs the start-up disk its figure', async () => {
+    let now = 0
+    const reader = new MacSystemReader({
+      platform: 'darwin',
+      mono: () => now,
+      cpuModel: 'none',
+      volumeName: () => 'Macintosh HD',
+      statfs: () => ({ bsize: 1000, blocks: 500_000_000, bavail: 1_000_000 }),
+      statfsAsync: async () => ({ bsize: 1000, blocks: 500_000_000, bavail: 1_000_000 }),
+      exec: async (file, args) => {
+        if (file === MOUNT_PATH) return { stdout: '/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)\n/dev/disk5s1 on /Volumes/Hung (apfs, local, journaled)', error: null }
+        if (args[3] !== MAC_FREE_SCRIPT || args.includes('/Volumes/Hung')) return { stdout: '', error: new Error('timed out') }
+        return { stdout: JSON.stringify(args.slice(4).map(() => 2e9)), error: null }
+      }
+    })
+    for (let minute = 0; minute < 5; minute += 1) {
+      await reader.refresh()
+      now += 61_000
+    }
+    assert.deepEqual(disksOf(reader.snapshot()!.disk, 'darwin').map((d) => d.level), ['critical', 'ok'])
+  })
+})
+
+describe('a Time Machine disk', () => {
+  /** `ioreg -r -d 1 -c AppleAPFSVolume`, cut down; its properties come in any order. */
+  const ioreg = [
+    '+-o Macintosh HD@1  <class AppleAPFSVolume, id 0x100000ae4, registered, matched, active, busy 0 (4 ms), retain 14>',
+    '    {',
+    '      "BSD Name" = "disk3s1"',
+    '      "Role" = ("System")',
+    '    }',
+    '+-o My Backup@2  <class AppleAPFSVolume, id 0x100000f12, registered, matched, active, busy 0 (2 ms), retain 11>',
+    '    {',
+    '      "Role" = ("Backup")',
+    '      "FullName" = "My \\"Role\\" = (\\"Backup\\")"',
+    '      "BSD Name" = "disk5s2"',
+    '    }',
+    '+-o Media@1  <class AppleAPFSVolume, id 0x100000f20, registered, matched, active, busy 0 (2 ms), retain 11>',
+    '    {',
+    '      "Role" = ()',
+    '      "BSD Name" = "disk7s1"',
+    '    }'
+  ].join('\n')
+  const lines = [
+    '/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)',
+    '/dev/disk5s2 on /Volumes/My Backup (apfs, local, nodev, nosuid, journaled)',
+    '/dev/disk7s1 on /Volumes/Media (apfs, local, nodev, nosuid, journaled, noowners)'
+  ]
+
+  test("is told by its volume's role; never the start-up disk", () => {
+    const backups = parseBackupDisks(ioreg)
+    assert.deepEqual([...backups], ['disk5'])
+    const mounts = parseMacMounts(lines.join('\n'))
+    assert.deepEqual(macVolumePlaces(mounts, 'Macintosh HD', backups).map((p) => p.unjudged ?? false), [false, true, false])
+    assert.equal(macVolumePlaces(mounts, 'Macintosh HD', new Set(['disk3']))[0]!.unjudged, undefined)
+    for (const text of ['', 'nothing of use']) assert.equal(parseBackupDisks(text).size, 0)
+  })
+
+  test('one formatted before APFS is told by where Time Machine backs up to', () => {
+    const says = 'Name          : Old Backup\nKind          : Local\nMount Point   : /Volumes/Old Backup\nID            : 7D8A1F6E\n> ==================================================\nName          : NAS\nKind          : Network\nURL           : smb://sam@nas.example/tm\nID            : 11C2\n'
+    assert.deepEqual([...parseBackupMounts(says)], ['/Volumes/Old Backup'])
+    assert.equal(parseBackupMounts('tmutil: No destinations configured.\n').size, 0)
+    const mounts = parseMacMounts([lines[0], '/dev/disk4s2 on /Volumes/Old Backup (hfs, local, nodev, nosuid, journaled)', '/dev/disk6s2 on /Volumes/Films (hfs, local, nodev, nosuid, journaled)'].join('\n'))
+    assert.deepEqual(macVolumePlaces(mounts, 'Macintosh HD', parseBackupMounts(says)).map((p) => p.unjudged ?? false), [false, true, false])
+  })
+
+  test('is asked about only on a Mac with another disk; a failed answer keeps the last one', async () => {
+    let now = 0
+    let mounted = lines.slice(0, 1)
+    let answer: string | null = ioreg
+    let destinations: string | null = ''
+    let asked = 0
+    const reader = new MacSystemReader({
+      platform: 'darwin',
+      mono: () => now,
+      volumeName: () => 'Macintosh HD',
+      statfsAsync: async () => ({ bsize: 4096, blocks: 1_000_000, bavail: 250_000 }),
+      exec: async (file, args) => {
+        if (file === MOUNT_PATH) return { stdout: mounted.join('\n'), error: null }
+        if (args.includes(MAC_FREE_SCRIPT)) return { stdout: JSON.stringify(args.slice(4).map((path) => (path.startsWith('/Volumes/') ? 0 : 2e9))), error: null }
+        if (file === TMUTIL_PATH) return destinations === null ? { stdout: '', error: new Error('timed out') } : { stdout: destinations, error: null }
+        if (!args.includes('AppleAPFSVolume')) return { stdout: '', error: null }
+        asked += 1
+        return answer === null ? { stdout: '', error: new Error('timed out') } : { stdout: answer, error: null }
+      }
+    })
+    const read = async () => {
+      now += 61_000
+      await reader.refresh()
+      return reader.snapshot()?.disk?.volumes?.map((v) => v.unjudged ?? false)
+    }
+    assert.deepEqual([await read(), asked], [[false], 0])
+    mounted = [...lines, '/dev/disk9s2 on /Volumes/Films (hfs, local, nodev, nosuid, journaled)']
+    answer = null
+    destinations = null
+    assert.deepEqual([await read(), asked], [[false, true, true, true], 1], 'until it is known, any disk but the start-up one may be')
+    answer = ioreg
+    assert.deepEqual([await read(), asked], [[false, true, false, true], 2], 'and without word from Time Machine, one with no role')
+    destinations = 'tmutil: No destinations configured.\n'
+    assert.deepEqual([await read(), asked], [[false, true, false, false], 3])
+    answer = null
+    destinations = null
+    assert.deepEqual([await read(), asked], [[false, true, false, false], 4])
+    mounted = [...mounted, '/dev/disk11s2 on /Volumes/Old Backup (hfs, local, nodev, nosuid, journaled)', '/dev/disk12s1 on /Volumes/New Backup (apfs, local, nodev, nosuid, journaled)']
+    assert.deepEqual([await read(), asked], [[false, true, false, false, true, true], 5], 'one plugged in since may be')
+    answer = ioreg
+    destinations = 'tmutil: No destinations configured.\n'
+    assert.deepEqual([await read(), asked], [[false, true, false, false, false, false], 6], 'until there is an answer')
   })
 })
 
@@ -233,6 +463,19 @@ describe('Linux', () => {
   test('where / is a small image, the real disk under /sysroot is the main one', () => {
     const atomic = ['composefs / overlay ro 0 0', '/dev/vda4 /sysroot xfs ro 0 0', '/dev/vda4 /var xfs rw 0 0'].join('\n')
     assert.deepEqual(linuxVolumePlaces(atomic, '/sysroot'), [{ path: '/sysroot', name: '/sysroot', main: true }])
+  })
+
+  test('a disk mounted read-only cannot fill up: left out, unless it is the main one or writable elsewhere', () => {
+    const image = ['/dev/sda3 / ext4 ro,relatime 0 0', '/dev/sda4 /usr ext4 ro,seclabel 0 0', '/dev/sda5 /var ext4 rw 0 0', '/dev/sdb1 /srv/files ext4 ro 0 0', '/dev/sdb1 /home/files ext4 rw,errors=remount-ro 0 0'].join('\n')
+    assert.deepEqual(linuxVolumePlaces(image, '/').map((v) => v.path), ['/', '/var', '/srv/files'])
+    // In mountinfo a mount and its filesystem are each read-only or not.
+    const info = [
+      '22 1 8:3 / / rw - ext4 /dev/sda3 rw',
+      '23 22 8:4 / /usr rw - ext4 /dev/sda4 ro,seclabel',
+      '24 22 8:5 / /data ro,nosuid shared:1 - ext4 /dev/sda5 rw',
+      '25 22 8:6 / /work rw - ext4 /dev/sda6 rw'
+    ].join('\n')
+    assert.deepEqual(linuxVolumePlaces(info, '/').map((v) => v.path), ['/', '/work'])
   })
 
   test('a disk a desktop mounts under /run/media is named by its label', () => {
@@ -388,6 +631,17 @@ describe('in a reading and a beacon', () => {
     const held = { net: null, diskIo: null, space: null, volumes: { value: volumes, at: 0 }, gpu: null, battery: null }
     assert.deepEqual(systemSnapshot(held, 1_000).disk?.volumes, volumes)
     assert.equal(systemSnapshot(held, 10 * 60_000).disk, null, 'too old: none')
+  })
+
+  test('a beacon says which disks are judged; 1.6 reads them as any other, and none of what a Mac on 1.6 sends is', () => {
+    const disk = { totalBytes: 994e9, usedBytes: 412e9, readBytesPerSec: null, writeBytesPerSec: null, volumes: [volumes[0]!, { ...volumes[1]!, unjudged: true }] }
+    const sample = localSample({ platform: 'darwin', system: { net: null, disk, gpu: null, battery: null } })
+    const meta = { run: 'r', seq: 1, intervalMs: 5_000 }
+    assert.deepEqual(decodeBeacon(encodeBeacon(sample, meta))!.system!.disk!.volumes, disk.volumes)
+    assert.deepEqual(v161.decodeBeacon(encodeBeacon(sample, meta)!)!.system!.disk!.volumes, volumes)
+    const old = decodeBeacon(v161.encodeBeacon(sample, meta))!.system!.disk!
+    assert.deepEqual([old.unjudged, old.volumes], [true, volumes.map((v) => ({ ...v, unjudged: true }))])
+    assert.deepEqual(decodeBeacon(v161.encodeBeacon({ ...sample, platform: 'linux' }, meta))!.system!.disk!.volumes, volumes)
   })
 
   test('a beacon carries them, bounded; a row out of shape is left out', () => {

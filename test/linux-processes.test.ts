@@ -20,7 +20,7 @@ import {
   READ_DEADLINE_MS,
   type ProcReading
 } from '../src/linux-processes.ts'
-import type { ProcessSource } from '../src/monitor.ts'
+import type { ProcessSource } from '../src/readings.ts'
 import { LIST_CACHE_MS, MAX_PROCESSES, NAME_MAX } from '../src/processes.ts'
 import { FakeTime, fixtureText, flush } from './helpers.ts'
 

@@ -1,12 +1,17 @@
 // Invented sample data for the 1.2 preview: what the sample fleet (sample-fleet.mjs) would add
 // with Fleet Monitor 1.2 (network, disk, GPU and battery readings, the process using the most
-// memory, and each machine's process list), in the worker's shapes (src/model.ts). Nothing here is a real machine, person, process
-// argument or path. Lists come without command lines, as the worker sends them.
+// memory, and each machine's process list) and with 1.7 (each GPU), in the worker's shapes
+// (src/model.ts). Nothing here is a real machine, person, process argument or path. Lists come
+// without command lines, as the worker sends them.
+import { diskSize, disksOf, worstDisk } from '../../panel/disks.mjs'
 import { sampleSnapshot } from './sample-fleet.mjs'
 
 const MIN = 60_000
 const MB = 1e6
 const MIB = 2 ** 20
+const GIB = 2 ** 30
+/** The Fleet Monitor every machine with full readings runs. */
+const VERSION = '1.7.0'
 
 /** Per-minute series, oldest first, 30 points (MB/s for network, % for GPU). */
 const SERIES = {
@@ -27,8 +32,37 @@ const SERIES = {
   }
 }
 
-/** Each machine's readings, as a 1.2 worker sends them (and 1.5's temperatures). `battery` is the
- *  scene's. */
+/** One GPU as the worker sends it (src/model.ts GpuDevice): null for what is not given. */
+const gpu = (id, name, percent, more = {}) => ({ id, name, percent, memUsedBytes: null, memTotalBytes: null, tempC: null, powerW: null, powerLimitW: null, clockMhz: null, cores: null, ...more })
+
+const FULL = [96, 97, 95, 98, 97, 99, 98, 96, 97, 98, 97, 95, 96, 98, 99, 97, 96, 98, 97, 96, 97, 98, 99, 98, 97, 96, 95, 97, 98, 97]
+const RISING = [0, 0, 0, 1, 0, 2, 4, 12, 28, 41, 47, 52, 49, 55, 58, 61, 57, 62, 66, 64, 68, 71, 69, 72, 70, 74, 73, 71, 72, 71]
+const IDLE = Array.from({ length: 30 }, (_, i) => (i === 11 ? 6 : i === 12 ? 3 : 0))
+
+const A6000 = (slot, percent, usedGb, tempC, powerW) => gpu(`0000:${slot}:00.0`, 'NVIDIA RTX A6000', percent, { memUsedBytes: usedGb * GIB, memTotalBytes: 48 * GIB, tempC, powerW, powerLimitW: 300 })
+
+const FOUR = [
+  [A6000('01', FULL.at(-1), 46.1, 84, 296.4), FULL],
+  [A6000('2c', RISING.at(-1), 31.2, 76, 241.8), RISING],
+  [A6000('41', IDLE.at(-1), 0.4, 38, 22.6), IDLE],
+  [A6000('61', FULL.at(-1) - 3, 43.8, 82, 299.1), FULL.map((v) => v - 3)]
+]
+
+/** The GPUs of ci-runner-02 in the GPU scenes, with each one's use by the minute. `older` runs 1.6,
+ *  which gives one percentage. */
+const GPU_SCENES = {
+  'gpu-none': [],
+  'gpu-one': [[gpu('0000:01:00.0', 'NVIDIA GeForce RTX 4090', RISING.at(-1), { memUsedBytes: 17.4 * GIB, memTotalBytes: 24 * GIB, tempC: 67, powerW: 318.4, powerLimitW: 450 }), RISING]],
+  'gpu-four': FOUR,
+  'gpu-eight': [...FOUR, ...FOUR.map(([device, use], i) => [{ ...device, id: `0000:8${i}:00.0` }, use])],
+  'gpu-mixed': [
+    [gpu('0000:01:00.0', 'NVIDIA GeForce RTX 4070 Ti SUPER', RISING.at(-1), { memUsedBytes: 9.8 * GIB, memTotalBytes: 16 * GIB, tempC: 64, powerW: 201.7, powerLimitW: 285 }), RISING],
+    [gpu('0000:0a:00.0', 'AMD', IDLE.at(-1), { memUsedBytes: 1.3 * GIB, memTotalBytes: 16 * GIB, tempC: 46, powerW: 18, powerLimitW: 263 }), IDLE]
+  ],
+  'gpu-older': [[gpu(null, null, RISING.at(-1)), RISING]]
+}
+
+/** Each machine's readings, as a worker sends them. `battery` is the scene's. */
 function systemOf(id, scene) {
   const s = SERIES[id]
   if (id === 'mbp') {
@@ -44,7 +78,7 @@ function systemOf(id, scene) {
           { name: 'Backup', totalBytes: 2e12, usedBytes: 1.21e12 }
         ]
       },
-      gpu: { percent: s.gpu.at(-1) },
+      gpu: { percent: s.gpu.at(-1), devices: [gpu('0x100000b38', 'Apple M3 Max', s.gpu.at(-1), { memUsedBytes: 1.4 * GIB, powerW: 2.6, clockMhz: 648, cores: 40 })] },
       temp: { cpuC: 58, gpuC: 47 },
       battery:
         scene === 'on-battery'
@@ -66,7 +100,7 @@ function systemOf(id, scene) {
           { name: 'Scratch', totalBytes: 1e12, usedBytes: 0.93e12 }
         ]
       },
-      gpu: { percent: s.gpu.at(-1) },
+      gpu: { percent: s.gpu.at(-1), devices: [gpu('0x100000c41', 'Apple M2 Ultra', s.gpu.at(-1), { memUsedBytes: 22.6 * GIB, powerW: 74.2, clockMhz: 1_290, cores: 76 })] },
       temp: { cpuC: 71, gpuC: 66 },
       battery: { present: false, percent: null, state: null, source: 'ac', minutesRemaining: null }
     }
@@ -166,6 +200,19 @@ const MINI = [
   P('git', 6.1, 210, 1.6, 31570, 'ci', 4)
 ]
 
+const SERVER = [
+  P('java', 410, 3920, null, 31544, 'build', 840),
+  P('node', 192, 2210, null, 30120, 'build', 2460),
+  P('python3', 121, 6140, null, 29903, 'build', 96),
+  P('postgres', 88, 1830, null, 912, 'postgres', 59160),
+  P('dockerd', 61, 420, null, 1220, 'root', 59160),
+  P('cc1plus', 47, 980, null, 31602, 'build', 3),
+  P('containerd', 9.1, 160, null, 1188, 'root', 59160),
+  P('git', 6.1, 210, null, 31570, 'build', 4),
+  P('sshd', 0.4, 9, null, 31011, 'root', 42),
+  P('systemd', 0.1, 13, null, 1, 'root', 59160)
+]
+
 /** Quiet background processes, to fill a list out to its full length. */
 const DAEMONS = ['cfprefsd', 'distnoted', 'trustd', 'UserEventAgent', 'syslogd', 'mdworker_shared', 'coreaudiod', 'bluetoothd', 'powerd', 'logd', 'notifyd', 'configd', 'secd', 'opendirectoryd', 'airportd', 'sharingd', 'locationd', 'apsd', 'nsurlsessiond', 'cloudd']
 
@@ -193,31 +240,122 @@ export function sampleProcesses(id, now = Date.now()) {
   if (id === 'mbp') return list([...MBP, ...filler(412 - MBP.length, 20_000, 'sam')])
   if (id === 'studio') return list([...STUDIO, ...filler(60 - STUDIO.length, 40_000, 'ci')], { scope: 'top', total: 387, takenAt: now - 8_000 })
   if (id === 'mini') return list([...MINI, ...filler(60 - MINI.length, 50_000, 'ci')], { scope: 'top', total: 214, takenAt: now - 8_000 })
+  if (id === 'ci') return list(SERVER, { scope: 'top', total: 214, takenAt: now - 8_000 })
   return { machineId: id, state: 'unavailable', reason: 'not-mac', scope: 'full', takenAt: null, total: null, columns: columns([], now) }
 }
 
-/** The sample snapshot with what 1.2 adds. `scene`: 'on-battery' runs this computer on battery. */
-export function sampleActivitySnapshot(now = Date.now(), scene = '') {
+/** ci-runner-02 in a GPU scene: a Linux computer running Fleet Monitor, not the basic machine. */
+function gpuServer(m, scene, now) {
+  const gpus = GPU_SCENES[scene]
+  const devices = gpus.map(([device]) => device)
+  const some = devices.length > 0
+  const percent = Math.max(...devices.map((d) => d.percent))
+  const tail = byMinute(m.history.t, now)
+  const older = scene === 'gpu-older'
+  const perCore = Array.from({ length: 16 }, (_, i) => 18 + ((i * 37) % 41))
+  return {
+    ...m,
+    tier: 'full',
+    host: { ...m.host, platform: 'linux', arch: 'x64', cpuModel: 'AMD Ryzen Threadripper PRO 5955WX', uptimeSec: 12 * 86_400 },
+    cpu: { percent: 34, source: 'beacon', perCore, groups: null },
+    memory: { ...m.memory, used: 21.4 * GIB, available: 42.6 * GIB, total: 64 * GIB, percent: 33.4, source: 'beacon', kind: undefined, pressurePercent: undefined },
+    load: { one: 5.42, five: 5.18, fifteen: 4.96 },
+    health: { level: 'ok', reasons: [], cpu: 'ok', memory: 'ok' },
+    beacon: { ...m.beacon, state: 'fresh', remotePlugin: 'running', version: VERSION },
+    system: {
+      net: null,
+      disk: { volumes: scene === 'gpu-eight' ? EIGHT_DISKS : [disk('/', 960, 402, { main: true })] },
+      gpu: !some ? null : older ? { percent } : { percent, devices },
+      battery: null,
+      temp: { cpuC: 61, gpuC: !some ? null : older ? 67 : Math.max(...devices.map((d) => d.tempC)) }
+    },
+    processes: { state: 'waiting', reason: null, takenAt: null, largest: null },
+    history: {
+      ...m.history,
+      cpu: m.history.cpu.map((v) => Math.round(v * 3.5) / 10),
+      mem: m.history.mem.map((v) => Math.round(v * 4.3) / 10),
+      ...(older ? { gpu: tail(gpus[0][1]) } : { gpus: Object.fromEntries(gpus.map(([device, use]) => [device.id, tail(use)])) })
+    }
+  }
+}
+
+/** ci-runner-02 as `ssh` (src/model.ts SshView) has it: the basic machine, or read over SSH. */
+function withSsh(m, ssh, now) {
+  const view = { address: null, suggested: 'ci-runner-02', state: 'off', ...ssh }
+  if (view.state !== 'connected') return { ...m, ssh: view, processes: { state: 'unavailable', reason: 'basic', takenAt: null, largest: null } }
+  const server = gpuServer(m, 'gpu-one', now)
+  const tail = byMinute(m.history.t, now)
+  return {
+    ...server,
+    ssh: view,
+    beacon: { ...m.beacon, state: 'fresh', overSsh: true, version: VERSION },
+    memory: { ...server.memory, total: m.memory.total, used: (server.memory.percent / 100) * m.memory.total },
+    system: { ...server.system, net: { ...systemOf('studio', '').net, iface: 'eth0' } },
+    processes: { state: 'top', reason: null, takenAt: now - 8_000, largest: { pid: 31544, name: 'java', mem: 3920 * MIB } },
+    history: { ...server.history, rx: tail(SERIES.studio.down.map((v) => v * MB)), tx: tail(SERIES.studio.up.map((v) => v * MB)) }
+  }
+}
+
+/** A series by the minute, newest last, as a value for each of the sample's points. */
+const byMinute = (t, now) => (series) => t.map((at) => series[Math.max(0, series.length - 1 - Math.floor((now - at) / MIN))] ?? null)
+
+const disk = (name, gb, freeGb, over) => ({ name, totalBytes: gb * 1e9, usedBytes: (gb - freeGb) * 1e9, ...over })
+/** Each machine's disks in the 'disks' scene: a healthy one beside a Time Machine disk, which fills
+ *  up on purpose; a critical one beside 4 TB at 95%, which is fine; and a busy one. */
+const DISKS = {
+  mbp: [disk('Macintosh HD', 994, 582, { main: true }), disk('Time Machine', 2_000, 6, { unjudged: true })],
+  studio: [disk('Macintosh HD', 2_000, 580, { main: true }), disk('Media', 4_000, 200), disk('Scratch', 1_000, 8.2)],
+  mini: [disk('Macintosh HD', 494, 38, { main: true })]
+}
+
+/** As many disks as are shown (panel/disks.mjs MAX_VOLUMES), one of them busy. */
+const EIGHT_DISKS = [disk('/', 960, 402, { main: true }), disk('/scratch', 200, 31), ...Array.from({ length: 6 }, (_, i) => disk(`/data${i + 1}`, 8_000, 5_200 - i * 700))]
+
+/** `health` with the machine's worst disk in it, as the worker judges it (src/health.ts). */
+function withDisk(health, system) {
+  const worst = worstDisk(disksOf(system.disk))
+  const rank = (level) => ['ok', 'busy', 'strained', 'critical'].indexOf(level)
+  if (!worst || worst.level === 'ok' || rank(worst.level) < rank(health.level)) return health
+  const reason = `disk ${worst.name} ${worst.usedPct}% used, ${diskSize(worst.freeBytes)} free`
+  return { ...health, level: worst.level, disk: worst.level, reasons: [...(worst.level === health.level ? health.reasons : []), reason] }
+}
+
+/** The sample snapshot with what 1.2 and later add. `scene`: 'on-battery' runs this computer on
+ *  battery; one of GPU_SCENES gives ci-runner-02 those GPUs; 'disks' fills some disks; 'one-disk'
+ *  leaves each machine its startup disk alone; 'headless' has Orca unable to list plugins on
+ *  ci-runner-02; 'away' keeps an SSH address for the offline machine. `diskSpace`: the setting.
+ *  `ssh`: how ci-runner-02 is read over SSH, when it is not merely offered. */
+export function sampleActivitySnapshot(now = Date.now(), scene = '', diskSpace = true, ssh = null) {
   const snapshot = sampleSnapshot('live', now)
   snapshot.machines = snapshot.machines.map((m) => {
+    if (m.id === 'ci') {
+      const beacon = scene === 'headless' ? { ...m.beacon, remotePlugin: 'unknown' } : m.beacon
+      if (!GPU_SCENES[scene]) return withSsh({ ...m, beacon }, ssh, now)
+      const server = gpuServer(m, scene, now)
+      return diskSpace ? { ...server, health: withDisk(server.health, server.system) } : server
+    }
+    if (!m.online && scene === 'away') m = { ...m, ssh: { address: 'build@old-air', suggested: '', state: 'off' } }
     if (!m.online || m.tier !== 'full' || !SERIES[m.id]) {
       // A basic machine has no Fleet Monitor to ask.
       return { ...m, processes: { state: 'unavailable', reason: m.tier === 'basic' ? 'basic' : 'offline', takenAt: null, largest: null } }
     }
     const s = SERIES[m.id]
-    const t = m.history.t
-    // The sample's points are seconds apart; the series are per minute, newest last.
-    const tail = (series) => t.map((at) => series[Math.max(0, series.length - 1 - Math.floor((now - at) / MIN))] ?? null)
+    const tail = byMinute(m.history.t, now)
     const history = { ...m.history, rx: tail(s.down.map((v) => v * MB)), tx: tail(s.up.map((v) => v * MB)) }
-    if (s.gpu) history.gpu = tail(s.gpu)
+    const system = systemOf(m.id, scene)
+    if (scene === 'disks') Object.assign(system.disk, { ...DISKS[m.id][0], volumes: DISKS[m.id] })
+    if (scene === 'one-disk') system.disk.volumes = system.disk.volumes.slice(0, 1)
+    if (s.gpu) history.gpus = { [system.gpu.devices[0].id]: tail(s.gpu) }
     // The process using the most memory in each machine's newest list.
     const largest = { mbp: { pid: 44790, name: 'python3.12', mem: 4710 * MIB }, studio: { pid: 71204, name: 'python3.12', mem: 29082 * MIB }, mini: { pid: 31544, name: 'java', mem: 3920 * MIB } }[m.id]
     return {
       ...m,
-      system: systemOf(m.id, scene),
+      beacon: { ...m.beacon, version: VERSION },
+      health: diskSpace ? withDisk(m.health, system) : m.health,
+      system,
       processes: { state: m.kind === 'local' ? 'full' : 'top', reason: null, takenAt: now - 8_000, largest },
       history
     }
   })
-  return snapshot
+  return { ...snapshot, diskSpace }
 }

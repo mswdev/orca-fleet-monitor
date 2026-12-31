@@ -5,17 +5,20 @@
 //             (/proc/net/route, or /proc/net/ipv6_route where there is no IPv4 default; about
 //             once a minute): bytes in and out per second from the interface's cumulative
 //             64-bit counters
-//   disk      `statfs` of `/` about once a minute (no file read): the volume's size, and used =
-//             size − available, as `df` counts available; /proc/diskstats about every 20 s:
+//   disk      `statfs` of `/` about once a minute (no file read): what is used of the volume and
+//             what is available, as in `df`, and the two together as its size (withoutReserve);
+//             /proc/diskstats about every 20 s:
 //             bytes read and written per second, summed over every whole physical disk (the
 //             devices listed in /sys/block, less those that only pass traffic on to another:
 //             loop, device mapper, md and the like, so traffic through LVM, LUKS or RAID is
 //             counted once)
-//   GPU       about every 30 s, the busiest of /sys/class/drm/card<N>/device/gpu_busy_percent
-//             (AMD's driver) and, only where NVIDIA's driver is loaded,
-//             `nvidia-smi --query-gpu=utilization.gpu`. Intel's driver gives no figure without
-//             privileges, so there is none for it. A GPU the kernel has put to sleep (a laptop's
-//             second one) is not asked: asking would wake it.
+//   GPU       about every 30 s, each card in /sys/class/drm: how busy it is
+//             (gpu_busy_percent), its memory (mem_info_vram_*), temperature and power (hwmon),
+//             all from AMD's driver, and of those only a temperature from some others (`nouveau`,
+//             `radeon`, an Intel Arc card's); and, only where NVIDIA's driver is loaded, the
+//             same from `nvidia-smi --query-gpu`. Intel's driver does not say how busy its GPU
+//             is without privileges, and one with nothing to say is not listed. A GPU the
+//             kernel has put to sleep (a laptop's second one) is not asked: asking would wake it.
 //   battery   /sys/class/power_supply about once a minute: power source, charge, state, and
 //             time remaining worked out from the battery's own energy and power figures
 //   temp      /sys/class/hwmon about every 30 s: the CPU's sensor (`coretemp`'s package,
@@ -36,13 +39,19 @@
 // about 4 ms when every part was due; no GPU or battery was there to be read.
 import { open, readdir, type FileHandle } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
-import { createRunBounded, type ExecFile } from './mac-memory.ts'
+import { createRunBounded, type ExecFile, type ExecResult } from './mac-memory.ts'
 import {
   diskSpaceOf,
   due,
+  GPU_NAME_MAX,
+  gpuDevice,
+  gpuKnown,
+  gpuMemory,
   heldTemp,
   heldVolumes,
+  highest,
   interfaceLabel,
+  MAX_GPUS,
   MAX_VOLUMES,
   plausibleTemp,
   readVolumes,
@@ -54,11 +63,12 @@ import {
   type Held,
   type StatFs,
   type StatFsAsync,
+  type VolumeBlocks,
   type VolumePlace,
   VOLUME_DEADLINE_MS,
   VOLUME_READS_MAX
 } from './mac-system.ts'
-import type { BatteryReading, MacSystem, NetReading, TempReading, VolumeReading } from './model.ts'
+import type { BatteryReading, GpuDevice, GpuReading, MacSystem, NetReading, TempReading, VolumeReading } from './model.ts'
 
 export const PROC_NET_ROUTE_PATH = '/proc/net/route'
 export const PROC_NET_IPV6_ROUTE_PATH = '/proc/net/ipv6_route'
@@ -81,6 +91,9 @@ export const ZFS_PATHS = ['/usr/sbin/zfs', '/sbin/zfs', '/usr/local/sbin/zfs'] a
 const ZFS_MAX_BYTES = 16 * 1024
 /** A ZFS pool's name: a letter, then letters, digits, spaces and _ - . : (never an option to zfs). */
 const ZFS_POOL = /^[A-Za-z][A-Za-z0-9_.: -]{0,254}$/
+/** Each GPU's figures. The name is last, whatever it holds. */
+export const NVIDIA_SMI_GPU_ARGS = ['--query-gpu=pci.bus_id,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,name', '--format=csv,noheader,nounits'] as const
+/** What is asked instead of a driver too old to know one of those fields. */
 export const NVIDIA_SMI_ARGS = ['--query-gpu=utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'] as const
 /** The main volume: `/`, except where `/` is a small read-only image (Fedora Atomic and CoreOS
  *  mount a composefs of a few MB there, always full) and the real disk is under `/sysroot` and
@@ -100,7 +113,6 @@ export const linuxSystemRunBounded: ExecFile = createRunBounded()
  *  (src/linux-processes.ts) is the only one a person writes. */
 export const MAX_FILE_BYTES = 1024 * 1024
 const MAX_DISKS = 256
-const MAX_GPUS = 16
 const MAX_SUPPLIES = 32
 /** The most hwmon chips and thermal zones looked at, and temperature inputs read per chip. */
 const MAX_HWMON = 128
@@ -304,6 +316,70 @@ export function parseGpuBusyPercent(text: unknown): number | null {
   if (typeof text !== 'string' || text.length > 16 || !/^\d{1,3}\s*$/.test(text)) return null
   const value = Number(text)
   return value <= 100 ? value : null
+}
+
+/** The vendors whose cards have figures in sysfs, by PCI vendor id. */
+const VENDORS: ReadonlyMap<string, string> = new Map([['1002', 'AMD'], ['10DE', 'NVIDIA'], ['8086', 'Intel']])
+
+/** A PCI address in the kernel's spelling: `nvidia-smi` prints `00000000:3D:00.0` for the
+ *  `0000:3d:00.0` of sysfs. Null for anything else. */
+export function pciAddress(text: string): string | null {
+  const address = text.trim().toLowerCase()
+  return isPciAddress(address) ? address.replace(/^0+(?=[0-9a-f]{4,}:)/, '') : null
+}
+
+/** A DRM card's `device/uevent`: its PCI address, and its maker, the only name sysfs has for most. */
+export function parseCardUevent(text: string | null): { id: string | null; vendor: string | null } {
+  const value = (key: string) => new RegExp(`^${key}=(.+)$`, 'm').exec(text ?? '')?.[1]
+  return { id: pciAddress(value('PCI_SLOT_NAME') ?? ''), vendor: VENDORS.get(value('PCI_ID')?.slice(0, 4) ?? '') ?? null }
+}
+
+/** A whole number of `per` to the unit wanted, from a file that holds one alone; null for none. */
+function parseWhole(text: string | null, per = 1): number | null {
+  return text !== null && DIGITS.test(text.trim()) ? Number(text) / per : null
+}
+
+/** Each GPU in nvidia-smi's answer to NVIDIA_SMI_GPU_ARGS, a line each. A figure a GPU does not
+ *  report (`[N/A]`, `[Not Supported]`) is null, whatever the others are: a GPU split into MIG
+ *  instances has no utilisation, one that shares the computer's memory has no memory of its own. */
+export function parseNvidiaGpus(text: unknown): GpuDevice[] {
+  if (typeof text !== 'string' || text.length > NVIDIA_SMI_MAX_BYTES) return []
+  const out: GpuDevice[] = []
+  for (const line of text.split('\n').slice(0, MAX_GPUS)) {
+    const cells = line.split(',').map((cell) => cell.trim())
+    const id = pciAddress(cells[0] ?? '')
+    if (id === null || cells.length < 8) continue
+    const figure = (at: number, unit = 1) => (/^\d{1,9}(?:\.\d{1,6})?$/.test(cells[at]!) ? Number(cells[at]) * unit : null)
+    const percent = figure(1)
+    out.push(
+      gpuDevice(id, {
+        name: cells.slice(7).join(', ').slice(0, GPU_NAME_MAX) || null,
+        percent: percent !== null && percent <= 100 ? percent : null,
+        ...gpuMemory(figure(2, 2 ** 20), figure(3, 2 ** 20)),
+        tempC: plausibleTemp(figure(4)),
+        powerW: figure(5),
+        powerLimitW: figure(6)
+      })
+    )
+  }
+  return out
+}
+
+/** What nvidia-smi says: each GPU; or, from a driver too old to be asked that, only the busiest
+ *  one's utilisation and the hottest one's temperature, as both platforms' readers used to ask. */
+export type NvidiaReading = { percent: number | null; tempC: number | null; devices: GpuDevice[] }
+
+/** Asks nvidia-smi, run by `run` (on Linux and Windows alike). One field a driver does not know
+ *  fails the whole query, which it says on its standard output. */
+export async function readNvidiaSmi(run: (args: readonly string[]) => Promise<ExecResult>): Promise<{ error: ExecResult['error']; reading: NvidiaReading | null }> {
+  const out = await run(NVIDIA_SMI_GPU_ARGS)
+  if (/is not a valid field to query/i.test(out.stdout)) {
+    const old = await run(NVIDIA_SMI_ARGS)
+    return { error: old.error, reading: old.error ? null : { percent: parseNvidiaSmi(old.stdout), tempC: parseNvidiaSmiTemp(old.stdout), devices: [] } }
+  }
+  if (out.error) return { error: out.error, reading: null }
+  const devices = parseNvidiaGpus(out.stdout)
+  return { error: null, reading: { percent: highest(devices.map((d) => d.percent)), tempC: highest(devices.map((d) => d.tempC)), devices } }
 }
 
 /** Column `column` (0 the utilisation, 1 the temperature) of each line of `nvidia-smi
@@ -533,6 +609,10 @@ function isEntryName(name: string): boolean {
 
 // --- volumes -------------------------------------------------------------------------------
 
+/** A volume without the blocks it keeps for root (5% of an ext4 disk), which are neither used nor
+ *  available to a person: `df` leaves them out of its percentage too. */
+const withoutReserve = (s: VolumeBlocks | null): VolumeBlocks | null => s && { ...s, blocks: s.blocks - (s.bfree ?? s.bavail) + s.bavail }
+
 /** Filesystems that hold a person's files on a disk of this machine. Network (nfs, cifs), virtual
  *  (proc, tmpfs, overlay, squashfs of a snap) and FUSE ones are left out: statfs of a stale network
  *  mount can block. */
@@ -559,24 +639,25 @@ function spaceRank(path: string): number {
   return i < 0 ? LINUX_SPACE_PATHS.length : i
 }
 
-/** One mount: its source, where it is mounted, its filesystem type, and (from mountinfo) the
- *  folder or file of that filesystem it shows, `/` for the whole of it. */
-type MountEntry = { source: string; path: string; type: string; root: string }
+/** One mount: its source, where it is mounted, its filesystem type, whether it is read-only, and
+ *  (from mountinfo) the folder or file of that filesystem it shows, `/` for the whole of it. */
+type MountEntry = { source: string; path: string; type: string; readOnly: boolean; root: string }
 
 /** /proc/self/mountinfo's lines, or /proc/self/mounts' (`<source> <path> <type> <options> 0 0`),
  *  with their octal escapes undone; at most 4,096. */
 export function mountEntries(text: unknown): MountEntry[] {
   if (typeof text !== 'string') return []
   const out: MountEntry[] = []
+  const ro = (...options: (string | undefined)[]) => options.some((o) => o?.split(',').includes('ro'))
   for (const line of text.split('\n').slice(0, 4096)) {
     const f = line.split(' ')
     if (/^\d+$/.test(f[0] ?? '') && /^\d+:\d+$/.test(f[2] ?? '')) {
       // mountinfo: <id> <parent> <major:minor> <root> <path> <options> [<optional>…] - <type> <source> <super options>
       const sep = f.indexOf('-', 6)
       if (sep < 0 || !f[3] || !f[4] || !f[sep + 1] || !f[sep + 2]) continue
-      out.push({ source: unescapeMount(f[sep + 2]!), path: unescapeMount(f[4]), type: f[sep + 1]!, root: unescapeMount(f[3]) })
+      out.push({ source: unescapeMount(f[sep + 2]!), path: unescapeMount(f[4]), type: f[sep + 1]!, readOnly: ro(f[5], f[sep + 3]), root: unescapeMount(f[3]) })
     } else if (f[0] && f[1] && f[2]) {
-      out.push({ source: unescapeMount(f[0]), path: unescapeMount(f[1]), type: f[2], root: '/' })
+      out.push({ source: unescapeMount(f[0]), path: unescapeMount(f[1]), type: f[2], readOnly: ro(f[3]), root: '/' })
     }
   }
   return out
@@ -610,26 +691,30 @@ function mountName(path: string): string {
  * filesystem on a block device (not a loop device), and each ZFS pool, once per disk (a btrfs disk
  * mounted at several subvolumes, a pool's datasets: one space), at the mount that names it best
  * (namesBetter). A pool is marked with its name: its space is the pool's (`zfs list`), never one
- * dataset's. The main one is the disk mounted at `mainPath`, the path the machine's own disk
+ * dataset's. A disk mounted read-only everywhere cannot fill up, so it is left out (an immutable
+ * system's image is always full), unless it is the main one. The main one is the disk mounted at `mainPath`, the path the machine's own disk
  * figures were read at (LINUX_SPACE_PATHS); when no disk is mounted there (a container's root is
  * an overlay), none is, and the machine's own figures stand for it. Takes /proc/self/mountinfo or
  * /proc/self/mounts.
  */
 export function linuxVolumePlaces(text: unknown, mainPath: string | null = null): VolumePlace[] {
   const disks = new Map<string, MountEntry & { pool?: string }>()
+  const writable = new Set<string>()
   for (const entry of mountEntries(text)) {
     const { source, path, type } = entry
     if (!DISK_FS.has(type)) continue
     const zfs = type === 'zfs'
     if (!zfs && (!source.startsWith('/dev/') || /^\/dev\/(loop|zram|ram)\d/.test(source))) continue
-    if (!path.startsWith('/') || skippedMount(path)) continue
     const pool = zfs ? source.split('/')[0]! : undefined
     if (pool !== undefined && !ZFS_POOL.test(pool)) continue
     const key = pool !== undefined ? `zfs:${pool}` : source
+    if (!entry.readOnly) writable.add(key)
+    if (!path.startsWith('/') || skippedMount(path)) continue
     const held = disks.get(key)
     if (held === undefined || namesBetter(entry, held, mainPath)) disks.set(key, { ...entry, ...(pool !== undefined ? { pool } : {}) })
   }
-  const places: VolumePlace[] = [...disks.values()].map(({ path, pool }) => ({ path, name: mountName(path), ...(pool !== undefined ? { pool } : {}) }))
+  const listed = [...disks].filter(([key, { path }]) => writable.has(key) || path === mainPath)
+  const places: VolumePlace[] = listed.map(([, disk]) => disk).map(({ path, pool }) => ({ path, name: mountName(path), ...(pool !== undefined ? { pool } : {}) }))
   const main = mainPath === null ? undefined : places.find((v) => v.path === mainPath)
   if (main) main.main = true
   return [...(main ? [main] : []), ...places.filter((v) => v !== main)]
@@ -688,7 +773,7 @@ export class LinuxSystemReader {
   private diskCounters: { byName: Map<string, { read: number; write: number }>; at: number } | null = null
   private diskIo: Held<{ read: number; write: number }> | null = null
   private diskIoTriedAt = Number.NEGATIVE_INFINITY
-  private gpu: Held<number> | null = null
+  private gpu: Held<GpuReading> | null = null
   private gpuTriedAt = Number.NEGATIVE_INFINITY
   /** The hwmon chips' and thermal zones' figures, from the temperature part. */
   private sensorTemp: Held<TempReading> | null = null
@@ -786,7 +871,7 @@ export class LinuxSystemReader {
     // A pool's space is the pool's, from zfs; with no answer from it, the pool is left out.
     const statfs: StatFsAsync = (path) => {
       const place = places.find((p) => p.path === path)
-      if (!place?.pool) return this.statfsVolume(path)
+      if (!place?.pool) return this.statfsVolume(path).then(withoutReserve)
       const size = sizes.get(place.pool)
       return Promise.resolve(size ? { bsize: 1, blocks: size.used + size.available, bavail: size.available } : null)
     }
@@ -894,12 +979,14 @@ export class LinuxSystemReader {
   private async readGpu(now: number): Promise<void> {
     this.gpuTriedAt = now
     // One after the other, as every read of a driver's file here is: see `readSupply`.
-    const drm = await this.readDrmBusy()
-    const smi = await this.readNvidia()
-    const nvidia = parseNvidiaSmi(smi)
-    const percent = drm === null ? nvidia : nvidia === null ? drm : Math.max(drm, nvidia)
-    if (percent !== null) this.gpu = { value: percent, at: this.mono() }
-    this.nvidiaTemp = { value: parseNvidiaSmiTemp(smi), at: this.mono() }
+    const nvidia = await this.readNvidia()
+    const devices = [...(nvidia?.devices ?? [])]
+    // An old driver's figure with no GPU to it: a list of the others alone would hide it.
+    const unlisted = nvidia !== null && nvidia.percent !== null && devices.length === 0
+    await this.readCards(devices)
+    const percent = highest([nvidia?.percent ?? null, ...devices.map((d) => d.percent)])
+    if (percent !== null || devices.length > 0) this.gpu = { value: { percent, ...(devices.length > 0 && !unlisted ? { devices } : {}) }, at: this.mono() }
+    this.nvidiaTemp = { value: nvidia?.tempC ?? null, at: this.mono() }
   }
 
   /** The CPU's and the GPU's temperature from the hwmon chips (hwmonTemps), else the CPU's
@@ -907,23 +994,34 @@ export class LinuxSystemReader {
   private async readTemp(now: number): Promise<void> {
     this.tempTriedAt = now
     const chips: HwmonChip[] = []
-    for (const entry of ((await this.dir(SYS_HWMON_PATH)) ?? []).filter((n) => /^hwmon\d{1,4}$/.test(n)).sort().slice(0, MAX_HWMON)) {
-      const dir = `${SYS_HWMON_PATH}/${entry}`
-      const name = (await this.file(`${dir}/name`))?.trim()
-      if (!name || !(isCpuChip(name) || isGpuChip(name))) continue
-      // A GPU that is asleep is not asked: reading its sensor would wake it.
-      if (isGpuChip(name) && isRuntimeSuspended(await this.file(`${dir}/device/power/runtime_status`))) continue
-      const files = ((await this.dir(dir)) ?? []).filter((f) => /^temp\d{1,2}_input$/.test(f)).sort().slice(0, MAX_HWMON_INPUTS)
-      const inputs: HwmonChip['inputs'] = []
-      for (const file of files) {
-        const label = await this.file(`${dir}/${file.replace(/_input$/, '_label')}`)
-        inputs.push({ label, milli: await this.file(`${dir}/${file}`) })
-      }
-      chips.push({ name, inputs })
+    for (const dir of await this.hwmonDirs(SYS_HWMON_PATH)) {
+      const chip = await this.readChip(dir)
+      if (chip) chips.push(chip)
     }
     const { cpuC, gpuC } = hwmonTemps(chips)
     const cpu = cpuC ?? (await this.cpuZoneTemp())
     if (cpu !== null || gpuC !== null) this.sensorTemp = { value: { cpuC: cpu, gpuC }, at: this.mono() }
+  }
+
+  /** The chips under `path`: every one, or a card's own (`device/hwmon`). */
+  private async hwmonDirs(path: string): Promise<string[]> {
+    const names = ((await this.dir(path)) ?? []).filter((n) => /^hwmon\d{1,4}$/.test(n))
+    return names.sort().slice(0, MAX_HWMON).map((name) => `${path}/${name}`)
+  }
+
+  /** A chip whose temperatures are the CPU's or a GPU's, with each of its inputs. */
+  private async readChip(dir: string): Promise<HwmonChip | null> {
+    const name = (await this.file(`${dir}/name`))?.trim()
+    if (!name || !(isCpuChip(name) || isGpuChip(name))) return null
+    // A GPU that is asleep is not asked: reading its sensor would wake it.
+    if (isGpuChip(name) && isRuntimeSuspended(await this.file(`${dir}/device/power/runtime_status`))) return null
+    const files = ((await this.dir(dir)) ?? []).filter((f) => /^temp\d{1,2}_input$/.test(f)).sort().slice(0, MAX_HWMON_INPUTS)
+    const inputs: HwmonChip['inputs'] = []
+    for (const file of files) {
+      const label = await this.file(`${dir}/${file.replace(/_input$/, '_label')}`)
+      inputs.push({ label, milli: await this.file(`${dir}/${file}`) })
+    }
+    return { name, inputs }
   }
 
   /** The hottest thermal zone that is the CPU's (isCpuZone), for a CPU without a hwmon chip. */
@@ -937,27 +1035,42 @@ export class LinuxSystemReader {
     return best
   }
 
-  /** The busiest card that gives a `gpu_busy_percent`. A card that is asleep is passed over:
-   *  reading the figure wakes it on all but the newest kernels, and it would stay awake for as
-   *  long as it keeps being asked. */
-  private async readDrmBusy(): Promise<number | null> {
-    const names = await this.dir(SYS_DRM_PATH)
-    if (!names) return null
+  /** Adds to `devices` each card the kernel's drivers have figures for, less those nvidia-smi gave.
+   *  A card that is asleep is passed over: reading its figures wakes it on all but the newest
+   *  kernels, and it would stay awake for as long as it keeps being asked. */
+  private async readCards(devices: GpuDevice[]): Promise<void> {
     // card0, card1: not their connectors (card0-DP-1) or render nodes (renderD128).
-    const cards = names.filter((name) => /^card\d{1,3}$/.test(name)).slice(0, MAX_GPUS)
-    let best: number | null = null
-    for (const card of cards) {
+    const cards = ((await this.dir(SYS_DRM_PATH)) ?? []).filter((name) => /^card\d{1,3}$/.test(name)).sort()
+    for (const card of cards.slice(0, MAX_GPUS)) {
       const device = `${SYS_DRM_PATH}/${card}/device`
+      const { id, vendor } = parseCardUevent(await this.file(`${device}/uevent`))
+      if (id === null || devices.length >= MAX_GPUS || devices.some((d) => d.id === id)) continue
       if (isRuntimeSuspended(await this.file(`${device}/power/runtime_status`))) continue
-      const value = parseGpuBusyPercent(await this.file(`${device}/gpu_busy_percent`))
-      if (value !== null) best = best === null ? value : Math.max(best, value)
+      const gpu = await this.readCard(id, device)
+      // A server card says which product it is.
+      if (gpuKnown(gpu)) devices.push({ ...gpu, name: (await this.file(`${device}/product_name`))?.trim().slice(0, GPU_NAME_MAX) || vendor })
     }
-    return best
+  }
+
+  /** A card's figures, in amdgpu's files; another driver has only some of them. */
+  private async readCard(id: string, device: string): Promise<GpuDevice> {
+    const percent = parseGpuBusyPercent(await this.file(`${device}/gpu_busy_percent`))
+    const used = parseWhole(await this.file(`${device}/mem_info_vram_used`))
+    const total = parseWhole(await this.file(`${device}/mem_info_vram_total`))
+    const gpu = gpuDevice(id, { percent, ...gpuMemory(used, total) })
+    const [hwmon] = await this.hwmonDirs(`${device}/hwmon`)
+    const chip = hwmon === undefined ? null : await this.readChip(hwmon)
+    if (!chip) return gpu
+    const known = { ...gpu, tempC: hwmonTemps([chip]).gpuC }
+    // A GPU built into the CPU gives the power of both; only those have this voltage.
+    if ((await this.file(`${hwmon}/in1_label`))?.trim() === 'vddnb') return known
+    const watts = (await this.file(`${hwmon}/power1_average`)) ?? (await this.file(`${hwmon}/power1_input`))
+    return { ...known, powerW: parseWhole(watts, 1e6), powerLimitW: parseWhole(await this.file(`${hwmon}/power1_cap`), 1e6) }
   }
 
   /** NVIDIA's own tool, only where its driver is loaded (the driver makes this /proc file), and
    *  not while any NVIDIA GPU is asleep: `nvidia-smi` asks every one, and wakes those. */
-  private async readNvidia(): Promise<string | null> {
+  private async readNvidia(): Promise<NvidiaReading | null> {
     if ((await this.file(NVIDIA_VERSION_PATH)) === null) return null
     const addresses = ((await this.dir(NVIDIA_GPUS_PATH)) ?? []).filter(isPciAddress).slice(0, MAX_GPUS)
     if (addresses.length > 0) {
@@ -965,7 +1078,11 @@ export class LinuxSystemReader {
         if (isRuntimeSuspended(await this.file(`${SYS_PCI_DEVICES_PATH}/${address}/power/runtime_status`))) return null
       }
     }
-    return this.run(NVIDIA_SMI_PATH, NVIDIA_SMI_ARGS, NVIDIA_SMI_MAX_BYTES)
+    try {
+      return (await readNvidiaSmi((args) => this.exec(NVIDIA_SMI_PATH, args, { timeout: TIMEOUT_MS, maxBuffer: NVIDIA_SMI_MAX_BYTES }))).reading
+    } catch {
+      return null
+    }
   }
 
   private async readBattery(now: number): Promise<void> {
@@ -1006,7 +1123,7 @@ export class LinuxSystemReader {
     for (const path of LINUX_SPACE_PATHS) {
       let space: { total: number; used: number } | null = null
       try {
-        space = diskSpaceOf(this.statfs(path))
+        space = diskSpaceOf(withoutReserve(this.statfs(path)))
       } catch {
         space = null
       }
