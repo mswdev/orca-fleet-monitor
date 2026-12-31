@@ -426,6 +426,17 @@ describe('what Orca takes for a status bar item', () => {
     assert.equal(lines.length - 2 + Number(lines.at(-1)), 9, 'every machine is listed or counted')
   })
 
+  test('starts with the machine the text names; lost ones come by the level they were at', () => {
+    const lost = (id: string, level: 'strained' | 'critical') => ({ ...machine(id), lost: { how: 'stale' as const, since: 1, lastReadingAt: 0, level, summary: 'x'.repeat(100) } })
+    const critical = machine('env-hot', { cpu: 99 })
+    const starts = (...all: MachineState[]) => {
+      const { text, tooltip } = statusBarView(all)
+      return [text.split(' ')[0], ...tooltip.split('\n').slice(1).map((line) => line.split(':')[0])]
+    }
+    assert.deepEqual(starts(lost('env-a', 'strained'), critical), ['env-hot', 'env-hot', 'env-a'])
+    assert.deepEqual(starts(critical, lost('env-a', 'strained'), lost('env-b', 'critical')), ['env-b', 'env-b', 'env-hot', '+1'])
+  })
+
   test('a line too long by itself is cut short', () => {
     const state = machine('env-a', { cpu: 99 })
     const { tooltip } = statusBarView([{ ...state, health: { ...state.health, reasons: ['x'.repeat(400)] } }, machine('local')])

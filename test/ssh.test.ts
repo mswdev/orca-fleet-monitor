@@ -770,6 +770,39 @@ describe('from "Connect" to the readings', () => {
     await t.mounted.deactivate()
   })
 
+  test('and still are after a pause, when nothing is read for a while', async () => {
+    const t = await fleet({ settings: { backgroundMonitoring: false, sshMachines: JSON.stringify({ 'env-a': ADDRESS }) } })
+    t.far.platform = 'darwin'
+    await t.runWith(20_000, { platform: 'darwin', macMemory: macMemory({ total: 32 * GIB, pressure: 'critical', availablePercent: 4 }) })
+    t.ssh.last().exit(255)
+    await t.run(60_000)
+    const said = async () => [(await t.machine()).lost?.how, (await t.machine()).health.level]
+    assert.deepEqual(await said(), ['stale', 'critical'])
+    await t.run(5 * 60_000, false)
+    assert.equal(t.ssh.open().length, 0, 'paused')
+    await t.run(2_000)
+    assert.deepEqual(await said(), ['stale', 'critical'])
+    await t.mounted.deactivate()
+  })
+
+  test('a machine that stopped answering Orca as well still has after Disconnect', async () => {
+    const t = await fleet()
+    t.far.platform = 'darwin'
+    await t.connect(ADDRESS)
+    await t.runWith(20_000, { platform: 'darwin', macMemory: macMemory({ total: 32 * GIB, pressure: 'critical', availablePercent: 4 }) })
+    t.ssh.last().exit(255)
+    t.far.diag = false
+    await t.run(3 * 60_000)
+    assert.equal((await t.machine()).lost?.how, 'unanswered')
+    await t.connect('')
+    await t.run(2_000)
+    assert.equal((await t.machine()).lost?.how, 'unanswered')
+    t.far.diag = true
+    await t.run(3 * 60_000)
+    assert.equal((await t.machine()).lost ?? null, null, 'until it answers')
+    await t.mounted.deactivate()
+  })
+
   test('closed by Disconnect, by a cleared setting, by unpairing and by stopping', async () => {
     const ways: [string, (t: Awaited<ReturnType<typeof fleet>>) => Promise<unknown>][] = [
       ['Disconnect', (t) => t.connect('')],

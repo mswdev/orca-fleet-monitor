@@ -80,8 +80,8 @@ function namedKey(m: MachineState): string {
   return memory === level ? 'status.namedMemory' : disk === level ? 'status.namedDisk' : 'status.named'
 }
 
-/** How much a machine needs attention: one that stopped answering, then by its level, then offline. */
-const attention = (m: MachineState): number => (m.lost ? rank('critical') + 1 : m.online ? rank(m.health.level) : 0.5)
+/** How much a machine needs attention: by its level, a lost one before others at the same; then offline. */
+const attention = (m: MachineState): number => (m.lost ? rank(lostLevel(m.lost)) + 0.5 : m.online ? rank(m.health.level) : 0.5)
 
 /** `lines` as far as they fit, and how many more there are ("+2"), then `note`. The first is always
  *  there, cut short if it must be. */
@@ -103,11 +103,15 @@ export function statusBarView(all: readonly MachineState[], options: StatusBarOp
   let text: string
   let tone: StatusBarView['tone']
   let named: MachineState | null = null
+  /** The one the text is about: the tooltip starts with it. */
+  let first: MachineState | null = null
   if (lost && (!worst || worst.lost || rank(lostLevel(lost.lost!)) >= rank(level))) {
     named = lost
+    first = lost
     text = t('status.named', { name: clip(lost.name, 24), what: lostWords(lost) })
     tone = 'danger'
   } else if (worst && rank(level) > rank('ok')) {
+    first = worst
     text = t(namedKey(worst), { name: clip(worst.name, 24), what: t(`level.${level}`) })
     tone = level === 'critical' ? 'danger' : level === 'strained' ? 'warning' : 'accent'
   } else {
@@ -119,7 +123,7 @@ export function statusBarView(all: readonly MachineState[], options: StatusBarOp
     text += t(named ? 'status.moreOffline' : 'status.offline', { count: otherOffline })
     if (tone === 'neutral' || tone === 'accent') tone = 'warning'
   }
-  const lines = [...machines].sort((a, b) => attention(b) - attention(a)).map((m) => {
+  const lines = [...machines].sort((a, b) => Number(b === first) - Number(a === first) || attention(b) - attention(a)).map((m) => {
     const name = clip(m.name, 64)
     if (m.lost) {
       const now = m.online ? t('status.lineNow', { cpu: cpuText(m), mem: memoryText(m) }) : ''

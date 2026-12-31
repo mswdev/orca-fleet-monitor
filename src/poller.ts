@@ -1341,7 +1341,12 @@ export class FleetPoller {
       } else if (!address && slot.overSsh) {
         // Closed on purpose: its readings end here, and are not missed.
         this.clearBeacon(slot)
-        Object.assign(slot, { ownReadings: false, ownRun: null, lost: null, lostDiagSince: null, lostPending: null })
+        // Disconnected, and not only paused: nor are those that had stopped before. One that stopped
+        // answering Orca itself still has.
+        if (!this.settings.sshMachines?.[slot.id]) {
+          Object.assign(slot, { ownReadings: false, ownRun: null, lostPending: null })
+          if (slot.lost?.how === 'stale') Object.assign(slot, { lost: null, lostDiagSince: null })
+        }
         this.remerge(slot, false)
         this.changed()
       }

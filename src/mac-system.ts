@@ -605,6 +605,7 @@ export const realStatfs: StatFs = (path) => {
 /** The main volume: on macOS 10.15 and later the Data volume, which shares its APFS container's
  *  size and free space with the system volume; `/` before that, or should it not be there. */
 export const SPACE_PATHS = ['/System/Volumes/Data', '/'] as const
+const isStartup = (path: string): boolean => (SPACE_PATHS as readonly string[]).includes(path)
 
 type VolumeSpace = { total: number; used: number; unjudged?: boolean }
 /** The container's size and what is used of it, or null for figures out of shape. */
@@ -620,18 +621,19 @@ export function diskSpaceOf(s: VolumeBlocks | null): VolumeSpace | null {
 /**
  * The space available on the volume at each path it is given, as Finder shows it: free, and what
  * macOS clears by itself when it is needed (purgeable: caches, local snapshots, iCloud's copies).
- * Prints a JSON list, 0 where macOS does not say (as for some external disks).
+ * Prints a JSON list: 0 where macOS has no such figure, as for every disk but the start-up one,
+ * APFS or not, that was tried; null where it could not be asked.
  */
 export const MAC_FREE_SCRIPT = `function run(argv) {
 ObjC.import('Foundation');
 var key = 'NSURLVolumeAvailableCapacityForImportantUsageKey';
 return JSON.stringify(argv.map(function (path) {
   var values = $.NSURL.fileURLWithPath(path).resourceValuesForKeysError($([key]), null);
-  return values.isNil() ? 0 : Number(ObjC.unwrap(values.objectForKey(key))) || 0;
+  return values.isNil() ? null : Number(ObjC.unwrap(values.objectForKey(key))) || 0;
 }));
 }`
 
-/** MAC_FREE_SCRIPT's answer for `paths`: the bytes available at each, 0 where macOS does not say. */
+/** MAC_FREE_SCRIPT's answer for `paths`: the bytes available at each, 0 where macOS has no figure. */
 export function parseMacFree(text: unknown, paths: readonly string[]): Map<string, number> {
   const out = new Map<string, number>()
   let list: unknown = null
@@ -785,10 +787,10 @@ export function parseBackupMounts(text: string): Set<string> {
  * shows (not `nobrowse`) and can be written to (not `read-only`: a mounted installer image, a
  * recovery volume). APFS volumes in one container share its space, so they are one disk, named
  * after them all ("Media · Scratch") and read once; one in the start-up disk's container joins it.
- * Network shares are not `local`, so a stale one is never asked about. `backups`: parseBackupDisks'
- * and parseBackupMounts'; null while they are not known, when any but the start-up disk may be one.
+ * Network shares are not `local`, so a stale one is never asked about. `backups`: Time Machine's, or
+ * what may be, as parseBackupDisks and parseBackupMounts name them.
  */
-export function macVolumePlaces(mounts: readonly { device?: string; path: string; options: string[] }[], mainName: string | null, backups: ReadonlySet<string> | null = new Set()): VolumePlace[] {
+export function macVolumePlaces(mounts: readonly { device?: string; path: string; options: string[] }[], mainName: string | null, backups: ReadonlySet<string> = new Set()): VolumePlace[] {
   const groups = new Map<string, { path: string; names: string[]; main: boolean }>()
   const disk = (m: { device?: string; path: string; options: string[] }) => macDiskOf({ device: m.device ?? m.path, options: m.options })
   const data = mounts.find((m) => m.path === SPACE_PATHS[0]) ?? mounts.find((m) => m.path === '/')
@@ -803,7 +805,7 @@ export function macVolumePlaces(mounts: readonly { device?: string; path: string
     if (group) group.names.push(name)
     else groups.set(key, { path: m.path, names: [name], main: false })
   }
-  return [...groups].map(([key, g]) => ({ path: g.path, name: g.names.join(' · '), ...(g.main ? { main: true } : !backups || backups.has(key) || backups.has(g.path) ? { unjudged: true } : {}) }))
+  return [...groups].map(([key, g]) => ({ path: g.path, name: g.names.join(' · '), ...(g.main ? { main: true } : backups.has(key) || backups.has(g.path) ? { unjudged: true } : {}) }))
 }
 
 /** The start-up disk's name as Finder shows it: the entry in /Volumes that links to `/`. */
@@ -964,12 +966,11 @@ export class MacSystemReader {
   private space: Held<VolumeSpace> | null = null
   private volumes: Held<VolumeReading[]> | null = null
   private disksTriedAt = Number.NEGATIVE_INFINITY
-  /** The bytes Finder last called available, by path; 0 where it has had no figure for a while. */
+  /** The bytes Finder last called available, by path; 0 where it has had no figure for a while,
+   *  which is never the start-up disk. */
   private readonly free = new Map<string, Held<number>>()
-  /** The disks Time Machine backs up to, by their role and by where they are mounted, as last read;
-   *  null until then. */
-  private backups: Set<string> | null = null
-  private backupMounts: Set<string> | null = null
+  /** Whether each mount is a disk Time Machine backs up to, as last answered. */
+  private backups = new Map<string, boolean>()
   private readonly volumeName: () => Promise<string | null> | string | null
   private readonly statfsVolume: StatFsAsync
   private readonly volumesPending = new Set<string>()
@@ -1066,7 +1067,9 @@ export class MacSystemReader {
   private async readDisks(now: number): Promise<void> {
     this.disksTriedAt = now
     const places = await this.volumePlaces()
-    await this.readFree([...SPACE_PATHS, ...(places ?? []).slice(0, MAX_VOLUMES).map((p) => p.path)])
+    // The start-up disk by itself: another that does not answer never costs it its figure.
+    const others = (places ?? []).slice(0, MAX_VOLUMES).map((p) => p.path).filter((path) => !isStartup(path))
+    await Promise.all([this.readFree(SPACE_PATHS), this.readFree(others)])
     const space = SPACE_PATHS.map((path) => diskSpaceOf(this.withFree(path, this.statfs(path)))).find((s) => s !== null)
     if (space) this.space = { value: space, at: now }
     // Kept as it was only when the list could not be read: a disk taken out goes at once.
@@ -1084,22 +1087,31 @@ export class MacSystemReader {
     const places = macVolumePlaces(mounts, name)
     if (places.length <= 1) return places
     const [roles, destinations] = await Promise.all([this.run(IOREG_PATH, ['-r', '-d', '1', '-w', '0', '-c', 'AppleAPFSVolume'], IOREG_MAX_BYTES), this.run(TMUTIL_PATH, ['destinationinfo'])])
-    if (roles !== null) this.backups = parseBackupDisks(roles)
-    if (destinations !== null) this.backupMounts = parseBackupMounts(destinations)
-    // One formatted before APFS has no role: until Time Machine has answered, each may be one.
-    const mounted = this.backupMounts ?? mounts.filter((m) => m.options[0] === 'hfs').map((m) => m.path)
-    return macVolumePlaces(mounts, name, this.backups && new Set([...this.backups, ...mounted]))
+    const byRole = roles === null ? null : parseBackupDisks(roles)
+    const byMount = destinations === null ? null : parseBackupMounts(destinations)
+    // One formatted before APFS has no role. Where there is no answer now, a disk is what it was at
+    // the last one; one that was not there then may be Time Machine's. No other format can be.
+    const isBackup = (m: { device: string; path: string; options: string[] }): boolean => {
+      if (byMount?.has(m.path)) return true
+      if (m.options[0] === 'apfs' && byRole) return byRole.has(macDiskOf(m))
+      if (m.options[0] === 'hfs' && byMount) return false
+      return ['apfs', 'hfs'].includes(m.options[0]!) && (this.backups.get(m.path) ?? true)
+    }
+    this.backups = new Map(mounts.map((m) => [m.path, isBackup(m)]))
+    return macVolumePlaces(mounts, name, new Set([...this.backups].filter(([, backup]) => backup).map(([path]) => path)))
   }
 
   /** What Finder calls available at each of `paths`. A disk that is slow to answer is not asked:
-   *  one run answers for them all, so it would hold up the others' answers. */
+   *  one run answers for them all, so it would hold up the others' answers. The start-up disk always
+   *  has a figure, so 0 is no answer there. */
   private async readFree(paths: readonly string[]): Promise<void> {
     const asked = [...new Set(paths)].filter((path) => !this.volumesPending.has(path) && !this.volumesSlow.has(path))
+    if (asked.length === 0) return
     const answer = await this.run(OSASCRIPT_PATH, ['-l', 'JavaScript', '-e', MAC_FREE_SCRIPT, ...asked])
     const now = this.mono()
     for (const [path, value] of parseMacFree(answer, asked)) {
       const last = this.free.get(path)
-      if (value > 0 || !last?.value || now - last.at > SYSTEM_MAX_AGE.spaceMs) this.free.set(path, { value, at: now })
+      if (value > 0 || (!isStartup(path) && (!last?.value || now - last.at > SYSTEM_MAX_AGE.spaceMs))) this.free.set(path, { value, at: now })
     }
   }
 
